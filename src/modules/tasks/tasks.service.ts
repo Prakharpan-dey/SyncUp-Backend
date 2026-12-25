@@ -88,7 +88,14 @@ export class TasksService {
     const updateData: Record<string, unknown> = { updatedAt: new Date() };
     if (data.title) updateData.title = data.title;
     if (data.description !== undefined) updateData.description = data.description;
-    if (data.due_date !== undefined) updateData.dueDate = data.due_date;
+    if (data.due_date !== undefined) {
+      updateData.dueDate = data.due_date;
+      // A new day earns a new reminder. The app sends every field on every edit,
+      // so only an actual change counts.
+      updateData.remindedAt = sql`CASE
+        WHEN ${tasks.dueDate} IS DISTINCT FROM ${data.due_date}::date THEN NULL
+        ELSE ${tasks.remindedAt} END`;
+    }
     if (data.priority) updateData.priority = data.priority;
     if (data.tags) updateData.tags = data.tags;
     if (data.sharing_override !== undefined) updateData.sharingOverride = data.sharing_override;

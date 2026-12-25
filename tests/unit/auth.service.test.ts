@@ -31,6 +31,9 @@ const storedToken = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
+/** Finding whose token it is, then locking that user, come before reading it. */
+const owned = [[{ userId: USER }], [{ id: USER }]];
+
 describe('AuthService.refresh — rotation', () => {
   let auth: InstanceType<typeof AuthService>;
 
@@ -46,18 +49,33 @@ describe('AuthService.refresh — rotation', () => {
   });
 
   it('rejects an expired token', async () => {
-    dbMock.queueRows([storedToken({ expiresAt: past() })]);
+    dbMock.queueMany(...owned, [storedToken({ expiresAt: past() })]);
     await expect(auth.refresh('raw')).rejects.toMatchObject({ statusCode: 401 });
   });
 
   it('issues a new pair for a live token', async () => {
-    dbMock.queueRows([storedToken()]);
+    dbMock.queueMany(...owned, [storedToken()]);
     const result = await auth.refresh('raw');
 
     expect(result.access_token).toEqual(expect.any(String));
     expect(result.refresh_token).toEqual(expect.any(String));
     // Rotation means the presented token must not come back unchanged.
     expect(result.refresh_token).not.toBe('raw');
+  });
+});
+
+/** Refreshes together, or during a reset, each used to leave a live session. */
+describe('AuthService.refresh — taking turns', () => {
+  beforeEach(() => dbMock.reset());
+
+  it('holds the user row before reading the token it decides on', async () => {
+    dbMock.queueMany(...owned, [storedToken()]);
+    await new AuthService().refresh('raw');
+
+    const steps = dbMock.trace.map((c) => c.method);
+    expect(steps[0]).toBe('transaction');
+    expect(dbMock.trace.find((c) => c.method === 'for')?.args[0]).toBe('no key update');
+    expect(steps.indexOf('for')).toBeLessThan(steps.indexOf('update'));
   });
 });
 
@@ -74,6 +92,7 @@ describe('AuthService.refresh — reuse detection', () => {
    */
   it('re-issues when the token was revoked moments ago', async () => {
     dbMock.queueMany(
+      ...owned,
       [storedToken({ isRevoked: true, revokedAt: new Date() })],
       [storedToken({ id: 'live-row' })], // the session's current live token
     );
@@ -83,7 +102,7 @@ describe('AuthService.refresh — reuse detection', () => {
   });
 
   it('trips reuse detection once the grace window has passed', async () => {
-    dbMock.queueRows([
+    dbMock.queueMany(...owned, [
       storedToken({
         isRevoked: true,
         revokedAt: new Date(Date.now() - 5 * 60_000),
@@ -107,7 +126,7 @@ describe('AuthService.refresh — reuse detection', () => {
    * the throw; the predicate itself is covered by the manual check in the plan.
    */
   it('issues exactly one revoke before rejecting', async () => {
-    dbMock.queueRows([
+    dbMock.queueMany(...owned, [
       storedToken({
         isRevoked: true,
         revokedAt: new Date(Date.now() - 5 * 60_000),
@@ -122,6 +141,7 @@ describe('AuthService.refresh — reuse detection', () => {
 
   it('rejects when the session has no live token left', async () => {
     dbMock.queueMany(
+      ...owned,
       [storedToken({ isRevoked: true, revokedAt: new Date() })],
       [], // nothing live for this session
     );

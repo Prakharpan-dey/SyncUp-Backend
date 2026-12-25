@@ -14,6 +14,7 @@ import { redis } from '../core/redis/redis.js';
 import emailWorker from './email.worker.js';
 import feedWorker from './feed.worker.js';
 import notificationWorker from './notification.worker.js';
+import { resendApiKey } from './mailer.js';
 import { startCleanupSchedule, stopCleanupSchedule } from './cleanup.worker.js';
 import { startReminderSchedule, stopReminderSchedule } from './reminder.worker.js';
 import { describeError } from '../core/errors/describe-error.js';
@@ -33,9 +34,9 @@ console.log(
     `cleanup + reminders (timers) [${env.NODE_ENV}]`,
 );
 
-if (!env.SMTP_HOST) {
+if (!resendApiKey()) {
   console.warn(
-    '[Workers] SMTP_HOST is not set — email jobs will be consumed and skipped. ' +
+    '[Workers] RESEND_API_KEY is not set — email jobs will be consumed and skipped. ' +
       'Verification and password-reset emails will not be delivered.',
   );
 }

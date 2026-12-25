@@ -62,7 +62,7 @@ all of them; the essentials:
 | `REDIS_URL` | yes | Queues and rate limiting |
 | `JWT_ACCESS_SECRET` | yes | 32 characters minimum |
 | `PUBLIC_APP_URL` | in production | Emailed links are built from it, so a localhost value would be dead for whoever receives it |
-| `RESEND_API_KEY` / `SMTP_*` | for email | Needed by the **worker**, not the API |
+| `RESEND_API_KEY` | for email | Needed by the **worker**, not the API |
 | `FIREBASE_SERVICE_ACCOUNT` | for push | Service account JSON on one line. Worker only |
 | `REPORTS_EMAIL` | no | Support inbox that in-app reports are mailed to. Unset, reports are stored but not mailed |
 | `DATABASE_POOL_MAX` | no | Per instance, default 10 |

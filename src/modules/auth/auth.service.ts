@@ -1,6 +1,7 @@
 import { db } from '../../core/db/drizzle.js';
 import { users, refreshTokens, groups, groupMembers, userDevices } from '../../core/db/schema/index.js';
-import { eq, and, ne, desc, lt, sql } from 'drizzle-orm';
+import crypto from 'crypto';
+import { eq, and, or, ne, desc, isNull, sql } from 'drizzle-orm';
 import { hashPassword, comparePassword } from '../../core/utils/password.js';
 import { signAccessToken, generateRefreshToken, hashToken } from '../../core/utils/token.js';
 import { invalidateAccountCache } from '../../core/middleware/auth.middleware.js';
@@ -8,7 +9,7 @@ import { redis } from '../../core/redis/redis.js';
 import { enqueueEmail } from '../../core/queues/email.queue.js';
 import { AppError } from '../../core/errors/app-errors.js';
 import { env } from '../../core/config/env.js';
-import { AuthTokenService } from './auth-token.service.js';
+import { AuthTokenService, invalidLink } from './auth-token.service.js';
 import { verificationEmail, passwordResetEmail, emailChangedNotice } from './emails/templates.js';
 import {
   assertNotLockedOut, clearLoginFailures, mailAllowed, recordLoginFailure,
@@ -176,8 +177,17 @@ export class AuthService {
     // and then succeeds is not carrying a countdown into their next session.
     await clearLoginFailures(email, ip);
 
-    const { accessToken, refreshToken } = await this.generateTokenPair(user.id, {
-      deviceLabel: deviceLabel ?? null,
+    // Checking a password takes long enough for a reset to happen meanwhile. So
+    // take a turn on the user's row, as a reset does, and make sure the password
+    // just checked is still the one: a reset under way finishes first and this
+    // is refused, or this finishes first and the reset ends it.
+    const { accessToken, refreshToken } = await db.transaction(async (tx) => {
+      const [now] = await tx.select({ passwordHash: users.passwordHash }).from(users)
+        .where(eq(users.id, user.id)).for('no key update').limit(1);
+      if (now && now.passwordHash !== user.passwordHash) {
+        throw new AppError(401, 'Invalid credentials', 'UNAUTHORIZED');
+      }
+      return this.generateTokenPair(user.id, { deviceLabel: deviceLabel ?? null }, tx);
     });
 
     return {
@@ -199,15 +209,44 @@ export class AuthService {
    */
   async refresh(token: string) {
     const tokenHash = hashToken(token);
-    const [stored] = await db
+
+    // Everything is decided while holding the user's row, which a password reset
+    // also takes. Refreshes arriving together used to each read the token as
+    // live and each issue a new one, and one racing a reset could be issued
+    // after the reset had finished ending sessions, and so outlive it.
+    const outcome = await db.transaction(async (tx) => {
+      const [owner] = await tx
+        .select({ userId: refreshTokens.userId })
+        .from(refreshTokens)
+        .where(eq(refreshTokens.tokenHash, tokenHash))
+        .limit(1);
+      if (!owner) return { refused: ['Invalid refresh token', 'UNAUTHORIZED'] as const };
+
+      await this.lockUser(tx, owner.userId);
+
+      return this.rotate(tx, tokenHash);
+    });
+
+    // Thrown out here, not inside: an exception would roll back the revocation
+    // that detecting a stolen token has just made.
+    if ('refused' in outcome) throw new AppError(401, outcome.refused[0], outcome.refused[1]);
+    return { access_token: outcome.accessToken, refresh_token: outcome.refreshToken };
+  }
+
+  /** The rotation itself. The caller holds the user's row. */
+  private async rotate(
+    tx: Transaction, tokenHash: string,
+  ): Promise<
+    { accessToken: string; refreshToken: string } | { refused: readonly [string, string] }
+  > {
+    const [stored] = await tx
       .select()
       .from(refreshTokens)
       .where(eq(refreshTokens.tokenHash, tokenHash))
       .limit(1);
+    if (!stored) return { refused: ['Invalid refresh token', 'UNAUTHORIZED'] };
 
-    if (!stored) {
-      throw new AppError(401, 'Invalid refresh token', 'UNAUTHORIZED');
-    }
+    const session = { sessionId: stored.sessionId, deviceLabel: stored.deviceLabel };
 
     if (stored.isRevoked) {
       const revokedMsAgo = stored.revokedAt
@@ -219,21 +258,20 @@ export class AuthService {
         // stale token compromises one device; revoking every session punished
         // the user's other devices for it, and a single client-side race was
         // enough to sign them out everywhere at once.
-        await db
+        await tx
           .update(refreshTokens)
           .set({ isRevoked: true, revokedAt: new Date() })
           .where(eq(refreshTokens.sessionId, stored.sessionId));
-        throw new AppError(
-          401,
-          'Refresh token reuse detected. This session has been revoked.',
-          'TOKEN_REUSE',
-        );
+        await this.dropDevices(tx, stored.userId, stored.sessionId);
+        return {
+          refused: ['Refresh token reuse detected. This session has been revoked.', 'TOKEN_REUSE'],
+        };
       }
 
       // Inside the window: hand back the live token for this session rather
       // than minting another, so concurrent refreshes converge instead of
       // racing each other into a reuse trip.
-      const [current] = await db
+      const [current] = await tx
         .select()
         .from(refreshTokens)
         .where(and(
@@ -243,47 +281,29 @@ export class AuthService {
         .limit(1);
 
       if (!current || current.expiresAt < new Date()) {
-        throw new AppError(401, 'Refresh token expired', 'UNAUTHORIZED');
+        return { refused: ['Refresh token expired', 'UNAUTHORIZED'] };
       }
 
       // The raw token is unrecoverable from its hash, so the session is
       // re-issued instead — same sessionId, so this stays one device.
-      await db.update(refreshTokens)
+      await tx.update(refreshTokens)
         .set({ isRevoked: true, revokedAt: new Date() })
         .where(eq(refreshTokens.id, current.id));
-
-      const reissued = await this.generateTokenPair(stored.userId, {
-        sessionId: stored.sessionId,
-        deviceLabel: stored.deviceLabel,
-      });
-      return {
-        access_token: reissued.accessToken,
-        refresh_token: reissued.refreshToken,
-      };
+      return this.generateTokenPair(stored.userId, session, tx);
     }
 
     // Token expired
     if (stored.expiresAt < new Date()) {
-      throw new AppError(401, 'Refresh token expired', 'UNAUTHORIZED');
+      return { refused: ['Refresh token expired', 'UNAUTHORIZED'] };
     }
 
     // Rotate: revoke old, issue new — carrying the session forward so this
     // stays the same device.
-    await db
+    await tx
       .update(refreshTokens)
       .set({ isRevoked: true, revokedAt: new Date() })
       .where(eq(refreshTokens.id, stored.id));
-
-    const { accessToken, refreshToken: newRefreshToken } =
-      await this.generateTokenPair(stored.userId, {
-        sessionId: stored.sessionId,
-        deviceLabel: stored.deviceLabel,
-      });
-
-    return {
-      access_token: accessToken,
-      refresh_token: newRefreshToken,
-    };
+    return this.generateTokenPair(stored.userId, session, tx);
   }
 
   /**
@@ -327,6 +347,11 @@ export class AuthService {
       .update(refreshTokens)
       .set({ isRevoked: true, revokedAt: new Date() })
       .where(eq(refreshTokens.sessionId, stored.sessionId));
+    // The app may not have had a push token to send with the request.
+    await db.delete(userDevices).where(and(
+      eq(userDevices.userId, userId),
+      eq(userDevices.sessionId, stored.sessionId),
+    ));
   }
 
   /** Ends every session for the user, on every device. */
@@ -384,18 +409,43 @@ export class AuthService {
 
   /** Revokes one session by id — the "sign out this device" action. */
   async revokeSession(userId: string, sessionId: string) {
-    const revoked = await db
-      .update(refreshTokens)
-      .set({ isRevoked: true, revokedAt: new Date() })
-      .where(and(
-        eq(refreshTokens.userId, userId),
-        eq(refreshTokens.sessionId, sessionId),
-      ))
-      .returning({ id: refreshTokens.id });
+    const revoked = await db.transaction(async (tx) => {
+      await this.lockUser(tx, userId);
+      const rows = await tx
+        .update(refreshTokens)
+        .set({ isRevoked: true, revokedAt: new Date() })
+        .where(and(
+          eq(refreshTokens.userId, userId),
+          eq(refreshTokens.sessionId, sessionId),
+        ))
+        .returning({ id: refreshTokens.id });
+      if (rows.length > 0) await this.dropDevices(tx, userId, sessionId);
+      return rows;
+    });
 
     if (revoked.length === 0) {
       throw new AppError(404, 'Session not found', 'NOT_FOUND');
     }
+  }
+
+  /**
+   * Stops notifications to the device behind a session that has ended.
+   *
+   * Registrations from before sessions were recorded cannot be told apart, so
+   * they go too. Each device registers again the next time the app starts, and
+   * one that has been signed out no longer can.
+   */
+  private async dropDevices(tx: Transaction, userId: string, sessionId: string) {
+    await tx.delete(userDevices).where(and(
+      eq(userDevices.userId, userId),
+      or(eq(userDevices.sessionId, sessionId), isNull(userDevices.sessionId)),
+    ));
+  }
+
+  /** Makes everything that starts or ends this user's sessions take turns. */
+  private async lockUser(tx: Transaction, userId: string) {
+    await tx.select({ id: users.id }).from(users)
+      .where(eq(users.id, userId)).for('no key update').limit(1);
   }
 
   /**
@@ -404,14 +454,33 @@ export class AuthService {
    * The token is unique across the table, so claiming one already registered
    * to another account moves it. Without that, anyone could submit a victim's
    * token and have notifications delivered to their phone.
+   *
+   * Refused once [sessionId] has ended. An access token outlives its session by
+   * up to 15 minutes, long enough for someone just locked out by a password
+   * reset to sign their own phone up for the owner's notifications.
    */
-  async registerDevice(userId: string, token: string, platform: 'android' | 'ios' | 'web') {
-    await db.insert(userDevices)
-      .values({ userId, token, platform, lastSeenAt: new Date() })
-      .onConflictDoUpdate({
-        target: userDevices.token,
-        set: { userId, platform, lastSeenAt: new Date() },
-      });
+  async registerDevice(
+    userId: string, token: string, platform: 'android' | 'ios' | 'web', sessionId?: string,
+  ) {
+    await db.transaction(async (tx) => {
+      if (sessionId) {
+        await this.lockUser(tx, userId);
+        const [live] = await tx.select({ id: refreshTokens.id }).from(refreshTokens)
+          .where(and(
+            eq(refreshTokens.sessionId, sessionId),
+            eq(refreshTokens.userId, userId),
+            eq(refreshTokens.isRevoked, false),
+          )).limit(1);
+        if (!live) throw new AppError(401, 'This session has ended', 'UNAUTHORIZED');
+      }
+
+      const row = {
+        userId, platform, sessionId: sessionId ?? null, lastSeenAt: new Date(),
+      };
+      await tx.insert(userDevices)
+        .values({ token, ...row })
+        .onConflictDoUpdate({ target: userDevices.token, set: row });
+    });
   }
 
   /**
@@ -560,7 +629,7 @@ export class AuthService {
     // afterwards would leave the user with no working link at all.
     if (!(await mailAllowed('verify', user.email))) return;
 
-    const raw = await this.authTokens.issue(user.id, 'email_verify');
+    const raw = await this.authTokens.issue(user.id, 'email_verify', user.email);
     const url = buildEmailLink('verify-email', raw);
     const { subject, html } = verificationEmail({
       displayName: user.displayName,
@@ -584,11 +653,16 @@ export class AuthService {
   }
 
   async confirmEmailVerification(token: string) {
-    const userId = await this.authTokens.consume(token, 'email_verify');
+    const { userId, email } = await this.authTokens.consume(token, 'email_verify');
 
-    await db.update(users)
+    // Only the address the link went to has been proven. If the account moved
+    // to another one meanwhile, confirming that would vouch for an address
+    // nobody has shown they own.
+    const confirmed = await db.update(users)
       .set({ emailVerifiedAt: new Date(), updatedAt: new Date() })
-      .where(eq(users.id, userId));
+      .where(and(eq(users.id, userId), email ? eq(users.email, email) : undefined))
+      .returning({ id: users.id });
+    if (confirmed.length === 0) throw invalidLink();
 
     // The guard caches verification state, so drop it or the social surface
     // stays closed for up to a TTL after the user has just confirmed.
@@ -615,7 +689,7 @@ export class AuthService {
     // Past the hourly cap it is dropped just as silently, and before a new link
     // is issued, so the one already in the inbox keeps working.
     if (user?.passwordHash && (await mailAllowed('reset', user.email))) {
-      const raw = await this.authTokens.issue(user.id, 'password_reset');
+      const raw = await this.authTokens.issue(user.id, 'password_reset', user.email);
       const url = buildEmailLink('reset-password', raw);
       const { subject, html } = passwordResetEmail({
         displayName: user.displayName,
@@ -626,11 +700,12 @@ export class AuthService {
   }
 
   async resetPassword(token: string, newPassword: string) {
-    const userId = await this.authTokens.consume(token, 'password_reset');
+    const { userId, email } = await this.authTokens.check(token, 'password_reset');
 
     const [user] = await db.select().from(users)
       .where(eq(users.id, userId)).limit(1);
     if (!user) throw new AppError(404, 'User not found', 'NOT_FOUND');
+    if (email && email !== user.email) throw invalidLink();
 
     if (user.passwordHash) {
       const unchanged = await comparePassword(newPassword, user.passwordHash);
@@ -639,15 +714,17 @@ export class AuthService {
       }
     }
 
-    await db.update(users)
-      .set({ passwordHash: await hashPassword(newPassword), updatedAt: new Date() })
-      .where(eq(users.id, userId));
+    // Spent only now that the new password is acceptable.
+    await this.authTokens.consume(token, 'password_reset');
 
     // Whoever prompted the reset may already hold a session; end all of them.
-    await this.revokeAllSessions(userId);
+    await this.setPassword(userId, newPassword);
   }
 
-  async changePassword(userId: string, currentPassword: string, newPassword: string, ip?: string) {
+  /** Ends every session but [sessionId], the one that just proved who it is. */
+  async changePassword(
+    userId: string, currentPassword: string, newPassword: string, ip?: string, sessionId?: string,
+  ) {
     const [user] = await db.select().from(users)
       .where(eq(users.id, userId)).limit(1);
     if (!user) throw new AppError(404, 'User not found', 'NOT_FOUND');
@@ -667,11 +744,7 @@ export class AuthService {
       throw new AppError(400, 'New password must differ from the current one', 'BAD_REQUEST');
     }
 
-    await db.update(users)
-      .set({ passwordHash: await hashPassword(newPassword), updatedAt: new Date() })
-      .where(eq(users.id, userId));
-
-    await this.revokeAllSessions(userId);
+    await this.setPassword(userId, newPassword, sessionId);
     // Any reset link already in the user's inbox should stop working now that
     // they have demonstrably regained control of the account.
     await this.authTokens.invalidateOutstanding(userId, 'password_reset');
@@ -728,7 +801,10 @@ export class AuthService {
 
     // The guard caches "verified"; drop it so the change applies immediately.
     await invalidateAccountCache(userId);
+    // Both kinds, and not left to the new link to replace: that email can be held
+    // back by the hourly cap, and an old link would go on working.
     await this.authTokens.invalidateOutstanding(userId, 'password_reset');
+    await this.authTokens.invalidateOutstanding(userId, 'email_verify');
     await this.sendVerificationEmail(updated);
 
     const notice = emailChangedNotice({ displayName: user.displayName, newEmail });
@@ -738,10 +814,35 @@ export class AuthService {
     return this.sanitizeUser(updated);
   }
 
-  private async revokeAllSessions(userId: string) {
-    await db.update(refreshTokens)
-      .set({ isRevoked: true })
-      .where(eq(refreshTokens.userId, userId));
+  /**
+   * Changes the password, ends every session and stops their notifications, as
+   * one step. [keepSessionId] is spared.
+   *
+   * Updating the user's row makes any refresh wait until the sessions are
+   * gone, and it then finds its token revoked — see `refresh`.
+   */
+  private async setPassword(userId: string, newPassword: string, keepSessionId?: string) {
+    // Hashed first: it takes a quarter of a second, and the row is locked after.
+    const passwordHash = await hashPassword(newPassword);
+    await db.transaction(async (tx) => {
+      await tx.update(users)
+        .set({ passwordHash, updatedAt: new Date() })
+        .where(eq(users.id, userId));
+      await tx.update(refreshTokens)
+        .set({ isRevoked: true, revokedAt: new Date() })
+        .where(and(
+          eq(refreshTokens.userId, userId),
+          eq(refreshTokens.isRevoked, false),
+          keepSessionId ? ne(refreshTokens.sessionId, keepSessionId) : undefined,
+        ));
+      await tx.delete(userDevices).where(and(
+        eq(userDevices.userId, userId),
+        // `<>` is never true of null, so those rows are named as well.
+        keepSessionId
+          ? or(ne(userDevices.sessionId, keepSessionId), isNull(userDevices.sessionId))
+          : undefined,
+      ));
+    });
   }
 
   async getMe(userId: string) {
@@ -767,16 +868,17 @@ export class AuthService {
   private async generateTokenPair(
     userId: string,
     session?: { sessionId?: string; deviceLabel?: string | null },
+    tx: Transaction | typeof db = db,
   ) {
-    const accessToken = signAccessToken(userId);
+    const sessionId = session?.sessionId ?? crypto.randomUUID();
+    const accessToken = signAccessToken(userId, sessionId);
     const refreshToken = generateRefreshToken();
 
-    await db.insert(refreshTokens).values({
+    await tx.insert(refreshTokens).values({
       userId,
       tokenHash: hashToken(refreshToken),
       expiresAt: new Date(Date.now() + this.refreshExpiryMs),
-      // Left undefined at sign-in so the column default mints a fresh one.
-      ...(session?.sessionId ? { sessionId: session.sessionId } : {}),
+      sessionId,
       deviceLabel: session?.deviceLabel ?? null,
     });
 

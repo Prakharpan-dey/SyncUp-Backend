@@ -19,6 +19,11 @@ export const authTokens = pgTable('auth_tokens', {
   userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
   tokenHash: varchar('token_hash', { length: 255 }).notNull(),
   type: authTokenTypeEnum('type').notNull(),
+  /**
+   * The address the link was sent to. Confirming it proves that one address and
+   * no other, even if the account has moved on since. Null for older links.
+   */
+  email: varchar('email', { length: 255 }),
   expiresAt: timestamp('expires_at').notNull(),
   /** Set on first use. A non-null value means the token is spent. */
   usedAt: timestamp('used_at'),

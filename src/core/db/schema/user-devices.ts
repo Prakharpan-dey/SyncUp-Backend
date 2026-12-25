@@ -26,6 +26,11 @@ export const userDevices = pgTable('user_devices', {
   /** FCM registration token. */
   token: varchar('token', { length: 255 }).notNull(),
   platform: devicePlatformEnum('platform').notNull(),
+  /**
+   * The sign-in this device registered under, so ending that session can stop
+   * its notifications too. Null for a row from before sessions were recorded.
+   */
+  sessionId: uuid('session_id'),
   /** Refreshed on each claim, so stale devices can be pruned later. */
   lastSeenAt: timestamp('last_seen_at').defaultNow().notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),

@@ -1,3 +1,5 @@
+import type { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 import { createDbMock } from '../helpers/db-mock.js';
@@ -11,9 +13,6 @@ vi.mock('../../src/core/queues/notification.queue.js', () => ({ enqueueNotificat
 const { sendTaskReminders, sendAttendanceWarnings, serverShouldRemind } = await import(
   '../../src/workers/reminder.worker.js'
 );
-
-/** A one-off, date-only task: the only kind the server still reminds about. */
-const PLAIN = { seriesId: null, dueTime: null };
 
 const day = (offset: number) => {
   const d = new Date();
@@ -30,11 +29,13 @@ beforeEach(() => {
 });
 
 describe('task reminders', () => {
+  /** A row the sweep has just claimed, as the database returns it. */
+  const claimed = (id: string, over: object = {}) => ({
+    id, user_id: 'u1', title: 'Finish DBMS assignment', due_date: day(0), series_id: null, due_time: null, ...over,
+  });
+
   it('reminds about a task due today', async () => {
-    dbMock.queueMany(
-      [{ id: 't1', userId: 'u1', title: 'Finish DBMS assignment', dueDate: day(0), ...PLAIN }],
-      [], // nothing reminded yet
-    );
+    dbMock.queueRows([claimed('t1')]);
 
     expect(await sendTaskReminders()).toBe(1);
     expect(enqueued()[0]).toMatchObject({
@@ -47,53 +48,39 @@ describe('task reminders', () => {
   });
 
   it('distinguishes tomorrow from today in the title', async () => {
-    dbMock.queueMany(
-      [{ id: 't2', userId: 'u1', title: 'Lab report', dueDate: day(1), ...PLAIN }],
-      [],
-    );
-
+    dbMock.queueRows([claimed('t2', { due_date: day(1) })]);
     await sendTaskReminders();
     expect(enqueued()[0]).toMatchObject({ title: 'Due tomorrow' });
   });
 
-  /// The sweep runs every few hours; without this it would re-notify each time.
-  it('never reminds twice about the same task', async () => {
-    dbMock.queueMany(
-      [{ id: 't1', userId: 'u1', title: 'Finish DBMS assignment', dueDate: day(0), ...PLAIN }],
-      [{ taskId: 't1' }], // already sent
-    );
-
+  /**
+   * Whether someone was told used to be read back from the notifications list,
+   * so clearing it made every reminder come back. It is now claimed on the task,
+   * in the same statement that finds it.
+   */
+  it('claims in one statement, without reading the notifications list', async () => {
+    dbMock.queueRows([]);
     expect(await sendTaskReminders()).toBe(0);
-    expect(enqueueNotification).not.toHaveBeenCalled();
+
+    expect(dbMock.trace.map((c) => c.method)).toEqual(['execute']);
+    const query = new PgDialect().sqlToQuery(dbMock.trace[0].args[0] as SQL).sql;
+    expect(query).toContain('SET reminded_at = now()');
+    expect(query).toContain('reminded_at IS NULL');
+    expect(query).toContain('SKIP LOCKED');
+    expect(query).not.toContain('notifications');
   });
 
-  it('reminds only the tasks not already covered', async () => {
-    dbMock.queueMany(
-      [
-        { id: 't1', userId: 'u1', title: 'Already told', dueDate: day(0), ...PLAIN },
-        { id: 't2', userId: 'u1', title: 'Not yet told', dueDate: day(0), ...PLAIN },
-      ],
-      [{ taskId: 't1' }],
-    );
+  it('gives back everything it could not queue', async () => {
+    dbMock.queueRows([claimed('t1'), claimed('t2'), claimed('t3')]);
+    enqueueNotification.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('redis unreachable'));
+    vi.spyOn(console, 'error').mockImplementationOnce(() => {});
 
     expect(await sendTaskReminders()).toBe(1);
-    expect(enqueued()[0]).toMatchObject({ body: 'Not yet told' });
+    expect(enqueueNotification).toHaveBeenCalledTimes(2);
+    expect(dbMock.trace.find((c) => c.method === 'set')?.args[0]).toEqual({ remindedAt: null });
+    const where = dbMock.trace.find((c) => c.method === 'where')!.args[0] as SQL;
+    expect(new PgDialect().sqlToQuery(where).params).toEqual(['t2', 't3']);
   });
-
-  it('does no work and issues no dedupe query when nothing is due', async () => {
-    dbMock.queueRows([]);
-
-    expect(await sendTaskReminders()).toBe(0);
-    expect(enqueueNotification).not.toHaveBeenCalled();
-    // The early return matters: otherwise the `inArray` below runs on an empty
-    // list, which Postgres rejects.
-    expect(dbMock.trace.filter((c) => c.method === 'select')).toHaveLength(1);
-  });
-
-  // The `where` predicate itself is not assertable: Drizzle builds a circular
-  // SQL object that neither serialises nor exposes its operands. What the
-  // filter selects is covered behaviourally above — a task dated today is
-  // reminded as "Due today", one dated tomorrow as "Due tomorrow".
 });
 
 describe('attendance warnings', () => {
@@ -122,21 +109,14 @@ describe('attendance warnings', () => {
   });
 
   // Attendance climbs slowly; warning every sweep would be nagging.
-  it('stays quiet while the subject is in cooldown', async () => {
-    dbMock.queueMany([low], [{ subjectId: 's1' }]);
+  it('leaves the week between warnings to the claim itself', async () => {
+    dbMock.queueRows([low]);
+    await sendAttendanceWarnings();
 
-    expect(await sendAttendanceWarnings()).toBe(0);
-    expect(enqueueNotification).not.toHaveBeenCalled();
-  });
-
-  it('warns about other subjects while one is cooling down', async () => {
-    dbMock.queueMany(
-      [low, { ...low, id: 's2', name: 'Signals' }],
-      [{ subjectId: 's1' }],
-    );
-
-    expect(await sendAttendanceWarnings()).toBe(1);
-    expect(enqueued()[0]).toMatchObject({ metadata: { subject_id: 's2' } });
+    const query = new PgDialect().sqlToQuery(dbMock.trace[0].args[0] as SQL).sql;
+    expect(query).toContain('SET last_warned_at = now()');
+    expect(query).toContain('last_warned_at IS NULL');
+    expect(query).not.toContain('notifications');
   });
 
   it('does nothing when every subject is above its threshold', async () => {
@@ -173,15 +153,13 @@ describe('who reminds about what', () => {
   });
 
   it('drops occurrences even if the query returned them', async () => {
-    dbMock.queueMany(
-      [
-        { id: 't1', userId: 'u1', title: 'Take medicine', dueDate: day(0), seriesId: 's1', dueTime: '09:00' },
-        { id: 't2', userId: 'u1', title: 'Pay rent', dueDate: day(0), ...PLAIN },
-      ],
-      [],
-    );
+    const row = { user_id: 'u1', due_date: day(0) };
+    dbMock.queueRows([
+      { ...row, id: 't1', title: 'Take medicine', series_id: 's1', due_time: '09:00' },
+      { ...row, id: 't2', title: 'Pay rent', series_id: null, due_time: null },
+    ]);
 
     expect(await sendTaskReminders()).toBe(1);
-    expect(enqueueNotification.mock.calls[0][0]).toMatchObject({ body: 'Pay rent' });
+    expect(enqueued()[0]).toMatchObject({ body: 'Pay rent' });
   });
 });

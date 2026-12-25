@@ -10,6 +10,8 @@ import { redis } from '../redis/redis.js';
 declare module 'fastify' {
   interface FastifyRequest {
     userId: string;
+    /** The sign-in this request came from, when its token says. */
+    sessionId?: string;
     /** True once the user has confirmed their email address. */
     userEmailVerified: boolean;
   }
@@ -89,9 +91,10 @@ export async function authGuard(request: FastifyRequest, reply: FastifyReply) {
   }
 
   let userId: string;
+  let sessionId: string | undefined;
   try {
     const token = authHeader.split(' ')[1];
-    userId = verifyAccessToken(token).sub;
+    ({ sub: userId, sid: sessionId } = verifyAccessToken(token));
   } catch {
     return reply.status(401).send({ message: 'Invalid or expired token', code: 'UNAUTHORIZED' });
   }
@@ -102,6 +105,7 @@ export async function authGuard(request: FastifyRequest, reply: FastifyReply) {
   }
 
   request.userId = userId;
+  request.sessionId = sessionId;
   request.userEmailVerified = account.verified;
 }
 

@@ -1,8 +1,8 @@
-import { and, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
+import { eq, inArray, sql } from 'drizzle-orm';
 
 import { db } from '../core/db/drizzle.js';
 import { enqueueNotification } from '../core/queues/notification.queue.js';
-import { notifications, tasks } from '../core/db/schema/index.js';
+import { subjects, tasks } from '../core/db/schema/index.js';
 import { describeError } from '../core/errors/describe-error.js';
 
 /**
@@ -14,9 +14,13 @@ import { describeError } from '../core/errors/describe-error.js';
  *
  * A plain timer rather than a BullMQ queue, for the same reason as
  * `cleanup.worker.ts`: a Worker blocking on Redis around the clock to deliver a
- * handful of jobs a day costs more than the work. Both sweeps are idempotent —
- * they re-derive who is due from the database and skip anyone already told — so
- * two replicas running them concurrently is harmless.
+ * handful of jobs a day costs more than the work. Each sweep claims rows as it
+ * finds them, in one statement, so two replicas running at once split the work
+ * instead of doubling it.
+ *
+ * "Already told" is recorded on the task or subject. It used to be read back
+ * from the notifications list, so clearing the list, or swiping one away, made
+ * the next sweep send it again.
  */
 
 const RUN_EVERY_MS = 6 * 60 * 60 * 1000;
@@ -30,7 +34,10 @@ const FIRST_RUN_DELAY_MS = 90_000;
  * threshold would produce a warning on every sweep until the user attended
  * enough classes to climb back, which is nagging rather than useful.
  */
-const ATTENDANCE_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
+const ATTENDANCE_COOLDOWN_DAYS = 7;
+
+/** Rows claimed per statement, so one sweep never holds them all in memory. */
+const BATCH = 200;
 
 /** `YYYY-MM-DD`, matching how Postgres renders a `date` column. */
 function isoDay(offsetDays = 0): string {
@@ -65,61 +72,84 @@ export function serverShouldRemind(
  * and a task left pending for weeks would otherwise generate a notification on
  * every sweep forever.
  *
- * Deduplicated on `metadata.task_id`, so a task is reminded about at most once
- * in its life. Moving a due date therefore does not earn a second reminder —
- * the alternative, keying on date as well, would notify again every time
- * someone rescheduled.
+ * Each task is reminded about once. Moving its due date clears that (see
+ * `TasksService.updateTask`), because the old reminder was about another day.
  *
  * Days are UTC. Users have no stored timezone, so a reminder can land up to a
  * day early or late at the extremes; worth revisiting when the schema carries
  * one.
  */
 export async function sendTaskReminders(): Promise<number> {
-  const due = await db
-    .select({
-      id: tasks.id, userId: tasks.userId, title: tasks.title, dueDate: tasks.dueDate,
-      seriesId: tasks.seriesId, dueTime: tasks.dueTime,
-    })
-    .from(tasks)
-    .where(and(
-      eq(tasks.status, 'pending'),
-      inArray(tasks.dueDate, [isoDay(0), isoDay(1)]),
-      // Filtered in SQL so the sweep does not haul back every occurrence of
-      // every habit, and again in JS so the policy is testable. See
-      // `serverShouldRemind`.
-      isNull(tasks.seriesId),
-      isNull(tasks.dueTime),
-    ))
-    .then((rows) => rows.filter(serverShouldRemind));
+  let queued = 0;
 
-  if (due.length === 0) return 0;
+  for (;;) {
+    const claimed = (await db.execute(sql`
+      UPDATE tasks SET reminded_at = now()
+      WHERE id IN (
+        SELECT id FROM tasks
+        WHERE status = 'pending'
+          AND due_date IN (${isoDay(0)}::date, ${isoDay(1)}::date)
+          AND reminded_at IS NULL
+          -- In step with serverShouldRemind, which is what the tests check.
+          AND series_id IS NULL AND due_time IS NULL
+        LIMIT ${BATCH}
+        FOR UPDATE SKIP LOCKED
+      )
+      RETURNING id, user_id, title, due_date::text AS due_date, series_id, due_time
+    `)) as unknown as ClaimedTask[];
 
-  // One query for the whole batch rather than a lookup per task.
-  const alreadySent = await db
-    .select({ taskId: sql<string>`${notifications.metadata}->>'task_id'` })
-    .from(notifications)
-    .where(and(
-      eq(notifications.type, 'task_reminder'),
-      inArray(sql`${notifications.metadata}->>'task_id'`, due.map((t) => t.id)),
-    ));
+    for (const [i, task] of claimed.entries()) {
+      if (!serverShouldRemind({ seriesId: task.series_id, dueTime: task.due_time })) continue;
+      const ok = await queueOrRelease(
+        {
+          userId: task.user_id,
+          type: 'task_reminder',
+          title: task.due_date === isoDay(0) ? 'Due today' : 'Due tomorrow',
+          body: task.title,
+          deepLink: '/tasks',
+          metadata: { task_id: task.id },
+        },
+        // This one and the rest of the batch: they are marked but not sent.
+        () => db.update(tasks).set({ remindedAt: null })
+          .where(inArray(tasks.id, claimed.slice(i).map((t) => t.id))),
+      );
+      // The queue is down. Stop, or this would claim the same rows for ever.
+      if (!ok) return queued;
+      queued++;
+    }
 
-  const sent = new Set(alreadySent.map((r) => r.taskId));
-  const pending = due.filter((t) => !sent.has(t.id));
-
-  for (const task of pending) {
-    const dueToday = task.dueDate === isoDay(0);
-    await enqueueNotification({
-      userId: task.userId,
-      type: 'task_reminder',
-      title: dueToday ? 'Due today' : 'Due tomorrow',
-      body: task.title,
-      deepLink: '/tasks',
-      metadata: { task_id: task.id },
-    });
+    if (claimed.length < BATCH) break;
   }
 
-  console.log(`[Reminders] Task reminders queued: ${pending.length} of ${due.length} due`);
-  return pending.length;
+  if (queued > 0) console.log(`[Reminders] Task reminders queued: ${queued}`);
+  return queued;
+}
+
+interface ClaimedTask {
+  id: string;
+  user_id: string;
+  title: string;
+  due_date: string;
+  series_id: string | null;
+  due_time: string | null;
+}
+
+/**
+ * Queues a notification for a row already marked as told, or takes the mark back
+ * so the next sweep tries again. Returns whether it was queued.
+ */
+async function queueOrRelease(
+  job: Parameters<typeof enqueueNotification>[0],
+  release: () => PromiseLike<unknown>,
+): Promise<boolean> {
+  try {
+    await enqueueNotification(job);
+    return true;
+  } catch (err) {
+    console.error('[Reminders] Could not queue, will retry:', describeError(err));
+    await release();
+    return false;
+  }
 }
 
 /** One subject sitting below its attendance threshold. */
@@ -141,55 +171,44 @@ interface LowSubject {
  * Subjects with no sessions logged are skipped — 0 of 0 is not a shortfall.
  */
 export async function sendAttendanceWarnings(): Promise<number> {
-  const result = await db.execute(sql`
-    SELECT s.id,
-           s.user_id,
-           s.name,
-           s.threshold_pct,
-           ROUND(
-             100.0 * COUNT(a.id) FILTER (WHERE a.status = 'present') / COUNT(a.id)
-           )::int AS attended_pct
-      FROM subjects s
-      JOIN attendance_sessions a ON a.subject_id = s.id
-     GROUP BY s.id
-    HAVING COUNT(a.id) > 0
-       AND 100.0 * COUNT(a.id) FILTER (WHERE a.status = 'present') / COUNT(a.id)
-           < s.threshold_pct
-  `);
+  const claimed = (await db.execute(sql`
+    WITH low AS (
+      SELECT s.id,
+             ROUND(
+               100.0 * COUNT(a.id) FILTER (WHERE a.status = 'present') / COUNT(a.id)
+             )::int AS attended_pct
+        FROM subjects s
+        JOIN attendance_sessions a ON a.subject_id = s.id
+       GROUP BY s.id
+      HAVING 100.0 * COUNT(a.id) FILTER (WHERE a.status = 'present') / COUNT(a.id)
+             < s.threshold_pct
+    )
+    UPDATE subjects s SET last_warned_at = now()
+    FROM low
+    WHERE s.id = low.id
+      AND (s.last_warned_at IS NULL
+           OR s.last_warned_at < now() - make_interval(days => ${ATTENDANCE_COOLDOWN_DAYS}))
+    RETURNING s.id, s.user_id, s.name, s.threshold_pct, low.attended_pct
+  `)) as unknown as LowSubject[];
 
-  // The postgres.js driver returns a RowList, which is already an array — no
-  // `.rows` unwrapping as with node-postgres.
-  const low = result as unknown as LowSubject[];
-  if (low.length === 0) return 0;
-
-  const recent = await db
-    .select({ subjectId: sql<string>`${notifications.metadata}->>'subject_id'` })
-    .from(notifications)
-    .where(and(
-      eq(notifications.type, 'attendance_warning'),
-      gte(notifications.createdAt, new Date(Date.now() - ATTENDANCE_COOLDOWN_MS)),
-      inArray(sql`${notifications.metadata}->>'subject_id'`, low.map((s) => s.id)),
-    ));
-
-  const cooling = new Set(recent.map((r) => r.subjectId));
-  const toWarn = low.filter((s) => !cooling.has(s.id));
-
-  for (const subject of toWarn) {
-    await enqueueNotification({
-      userId: subject.user_id,
-      type: 'attendance_warning',
-      title: `${subject.name} attendance is low`,
-      body: `You are at ${subject.attended_pct}%, below your ${subject.threshold_pct}% target.`,
-      deepLink: '/attendance',
-      metadata: { subject_id: subject.id },
-    });
+  let queued = 0;
+  for (const subject of claimed) {
+    const ok = await queueOrRelease(
+      {
+        userId: subject.user_id,
+        type: 'attendance_warning',
+        title: `${subject.name} attendance is low`,
+        body: `You are at ${subject.attended_pct}%, below your ${subject.threshold_pct}% target.`,
+        deepLink: '/attendance',
+        metadata: { subject_id: subject.id },
+      },
+      () => db.update(subjects).set({ lastWarnedAt: null }).where(eq(subjects.id, subject.id)),
+    );
+    if (ok) queued++;
   }
 
-  console.log(
-    `[Reminders] Attendance warnings queued: ${toWarn.length} ` +
-      `(${low.length} below threshold, ${cooling.size} in cooldown)`,
-  );
-  return toWarn.length;
+  if (queued > 0) console.log(`[Reminders] Attendance warnings queued: ${queued}`);
+  return queued;
 }
 
 /** Runs both sweeps. One failing must not stop the other. */

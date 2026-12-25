@@ -45,6 +45,12 @@ function htmlReply(reply: FastifyReply) {
     );
 }
 
+/** The token from an emailed link. A repeated `?token=` arrives as a list. */
+function queryToken(query: unknown): string | undefined {
+  const { token } = query as { token?: unknown };
+  return typeof token === 'string' ? token : undefined;
+}
+
 /**
  * Credential endpoints are brute-force targets, so they get a far tighter budget
  * than the global 100/min. Keyed on IP plus submitted email, so one attacker
@@ -158,7 +164,9 @@ export async function authRoutes(app: FastifyInstance) {
   // POST /auth/devices — protected. Registers this device for push.
   app.post('/devices', { preHandler: [authGuard] }, async (request, reply) => {
     const body = registerDeviceSchema.parse(request.body);
-    await service.registerDevice(request.userId, body.fcm_token, body.platform);
+    await service.registerDevice(
+      request.userId, body.fcm_token, body.platform, request.sessionId,
+    );
     return reply.status(204).send();
   });
 
@@ -209,7 +217,7 @@ export async function authRoutes(app: FastifyInstance) {
   app.get('/verify-email', {
     config: { rateLimit: { max: 20, timeWindow: '15 minutes' } },
   }, async (request, reply) => {
-    const token = (request.query as { token?: string }).token;
+    const token = queryToken(request.query);
     htmlReply(reply);
 
     if (!token) return reply.status(400).send(invalidTokenPage('verification'));
@@ -251,7 +259,7 @@ export async function authRoutes(app: FastifyInstance) {
   app.get('/reset-password', {
     config: { rateLimit: { max: 20, timeWindow: '15 minutes' } },
   }, async (request, reply) => {
-    const token = (request.query as { token?: string }).token;
+    const token = queryToken(request.query);
     htmlReply(reply);
 
     if (!token) return reply.status(400).send(invalidTokenPage('reset'));
@@ -308,6 +316,7 @@ export async function authRoutes(app: FastifyInstance) {
       body.current_password,
       body.new_password,
       request.ip,
+      request.sessionId,
     );
     return reply.status(204).send();
   });

@@ -86,7 +86,7 @@ describe('changing your email', () => {
 
     const recipients = enqueueEmail.mock.calls.map(([mail]) => mail.to).sort();
     expect(recipients).toEqual([NEW, OLD].sort());
-    expect(tokens.issue).toHaveBeenCalledWith(USER, 'email_verify');
+    expect(tokens.issue).toHaveBeenCalledWith(USER, 'email_verify', NEW);
   });
 
   it('stops any reset link already sent to the old address', async () => {

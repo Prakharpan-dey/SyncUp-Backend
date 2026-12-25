@@ -4,18 +4,24 @@ import { env } from '../config/env.js';
 
 const JWT_ALGORITHM = 'HS256' as const;
 
-export function signAccessToken(userId: string): string {
-  return jwt.sign({ sub: userId }, env.JWT_ACCESS_SECRET, {
+/**
+ * [sessionId] says which sign-in the token belongs to, so what a device does with
+ * it — registering for notifications, above all — can end with that session.
+ */
+export function signAccessToken(userId: string, sessionId?: string): string {
+  const claims = { sub: userId, ...(sessionId ? { sid: sessionId } : {}) };
+  return jwt.sign(claims, env.JWT_ACCESS_SECRET, {
     expiresIn: env.JWT_ACCESS_EXPIRY as any,
     algorithm: JWT_ALGORITHM,
   });
 }
 
-export function verifyAccessToken(token: string): { sub: string } {
+/** `sid` is missing from tokens issued before sessions were recorded in them. */
+export function verifyAccessToken(token: string): { sub: string; sid?: string } {
   // Pin the algorithm explicitly — never let the token's own header choose it.
   return jwt.verify(token, env.JWT_ACCESS_SECRET, {
     algorithms: [JWT_ALGORITHM],
-  }) as { sub: string };
+  }) as { sub: string; sid?: string };
 }
 
 /**

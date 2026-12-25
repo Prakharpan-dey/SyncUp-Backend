@@ -34,6 +34,11 @@ export const tasks = pgTable('tasks', {
    */
   dueTime: varchar('due_time', { length: 5 }),
   completedAt: timestamp('completed_at'),
+  /**
+   * When the server last reminded about this task. Kept here, not read back from
+   * the notifications list: clearing that list made every reminder repeat.
+   */
+  remindedAt: timestamp('reminded_at'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 }, (table) => [

@@ -28,10 +28,10 @@ const envSchema = z.object({
     // SMTP_PASS when the host is Resend, since it is the same credential.
     RESEND_API_KEY: z.string().optional(),
 
+    // Only read to find that key in an older setup; nothing is sent over SMTP.
     SMTP_HOST: z.string().optional(),
-    SMTP_PORT: z.coerce.number().optional(),
-    SMTP_USER: z.string().optional(),
     SMTP_PASS: z.string().optional(),
+    /** The From line, e.g. `SyncUp <noreply@example.com>`. */
     SMTP_FROM: z.string().optional(),
 
     // Support inbox that in-app reports are emailed to. Unset, reports are
