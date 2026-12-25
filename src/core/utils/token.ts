@@ -18,6 +18,21 @@ export function verifyAccessToken(token: string): { sub: string } {
   }) as { sub: string };
 }
 
+/**
+ * The account a token was issued to, even if it has since expired.
+ *
+ * For counting requests only, never for letting one in: the signature is still
+ * checked, so the id cannot be made up, but an expired token proves nothing
+ * about who is holding it now.
+ */
+export function tokenSubject(token: string): string {
+  const { sub } = jwt.verify(token, env.JWT_ACCESS_SECRET, {
+    algorithms: [JWT_ALGORITHM],
+    ignoreExpiration: true,
+  }) as { sub: string };
+  return sub;
+}
+
 export function generateRefreshToken(): string {
   return crypto.randomBytes(40).toString('hex');
 }

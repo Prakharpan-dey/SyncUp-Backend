@@ -1,6 +1,7 @@
 import { Worker, Job } from 'bullmq';
 import { createWorkerConnection, workerPollingOptions } from '../core/redis/redis.js';
 import { env } from '../core/config/env.js';
+import { describeError } from '../core/errors/describe-error.js';
 
 const DEFAULT_PORT = 587;
 const RESEND_ENDPOINT = 'https://api.resend.com/emails';
@@ -77,7 +78,7 @@ const worker = new Worker('email', async (job: Job) => {
 
   if (!apiKey && (!env.SMTP_HOST || !env.SMTP_USER)) {
     console.warn(
-      `[EmailWorker] SKIPPED "${subject}" → ${to}. No delivery method configured: ` +
+      `[EmailWorker] SKIPPED job ${job.id}. No delivery method configured: ` +
         'set RESEND_API_KEY, or SMTP_HOST + SMTP_USER. ' +
         'These must be on the service running the worker, not just the API.',
     );
@@ -92,20 +93,20 @@ const worker = new Worker('email', async (job: Job) => {
     const id = apiKey
       ? await sendViaResendApi(mail, apiKey)
       : await sendViaSmtp(mail);
-    console.log(`[EmailWorker] Sent "${subject}" → ${to} via ${via} (id: ${id})`);
+    console.log(`[EmailWorker] Sent job ${job.id} via ${via} (id: ${id})`);
   } catch (err) {
     // Surface `from` — an unverified sender domain is the usual cause and is
     // invisible from the job payload alone.
     console.error(
-      `[EmailWorker] FAILED "${subject}" → ${to} | via=${via} from=${from}`,
-      err instanceof Error ? err.message : err,
+      `[EmailWorker] FAILED job ${job.id} | via=${via} from=${from}`,
+      describeError(err),
     );
     throw err; // let BullMQ record the failure and retry
   }
 }, { connection: createWorkerConnection(), ...workerPollingOptions });
 
 worker.on('failed', (job, err) => {
-  console.error(`[EmailWorker] Job ${job?.id} failed:`, err?.message ?? err);
+  console.error(`[EmailWorker] Job ${job?.id} failed:`, describeError(err));
 });
 
 export default worker;

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { FastifyInstance } from 'fastify';
 
 import { authGuard } from '../../core/middleware/auth.middleware.js';
+import { assertRoomForSeries } from '../../core/validation/limits.js';
 import { idParamSchema } from '../../core/validation/params.js';
 import { TaskSeriesService } from './task-series.service.js';
 import { createSeriesSchema, updateSeriesSchema } from './task-series.schema.js';
@@ -17,6 +18,7 @@ export async function taskSeriesRoutes(app: FastifyInstance) {
 
   app.post('/', async (request, reply) => {
     const body = createSeriesSchema.parse(request.body);
+    await assertRoomForSeries(request.userId, body.id);
     return reply.status(201).send(await service.createSeries(request.userId, body));
   });
 

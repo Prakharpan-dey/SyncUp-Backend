@@ -1,4 +1,5 @@
 import type { messaging } from 'firebase-admin';
+import { describeError } from '../core/errors/describe-error.js';
 
 /** Aliased so the exported signature does not name a deep internal path. */
 type Messaging = messaging.Messaging;
@@ -32,7 +33,7 @@ export function getMessaging(): Promise<Messaging | null> {
       }
       return admin.messaging();
     } catch (err) {
-      console.error('[NotificationWorker] Firebase init failed:', err);
+      console.error('[NotificationWorker] Firebase init failed:', describeError(err));
       return null;
     }
   })();

@@ -3,7 +3,9 @@ import { authGuard } from '../../core/middleware/auth.middleware.js';
 import { AppError } from '../../core/errors/app-errors.js';
 import { AuthService } from './auth.service.js';
 import { assertSignupAllowed, recordSignup } from './login-guard.js';
-import { accountOrIpKey } from '../../core/security/rate-limit-key.js';
+import {
+  accountOrIpKey, addressCeiling, emailKey, refreshKey,
+} from '../../core/security/rate-limit-key.js';
 import {
   verifiedPage,
   invalidTokenPage,
@@ -59,21 +61,43 @@ const credentialRateLimit = {
       // always empty and every email from one address shared five attempts.
       hook: 'preHandler' as const,
       keyGenerator: (request: { ip: string; body?: unknown }) => {
-        const email = (request.body as { email?: string } | undefined)?.email ?? '';
-        return `${request.ip}:${email.toLowerCase()}`;
+        const email = (request.body as { email?: unknown } | undefined)?.email;
+        return `${request.ip}:${emailKey(email)}`;
       },
     },
   },
 };
 
-/** Refresh is legitimate more often than login, but still not 100/min. */
+/**
+ * Per session, after the body is parsed. A phone needs one refresh per 15
+ * minutes and presents a new token each time, so ten of the same one is a
+ * client stuck in a loop or someone guessing.
+ */
 const refreshRateLimit = {
-  config: { rateLimit: { max: 20, timeWindow: '15 minutes' } },
+  config: {
+    rateLimit: {
+      max: 10, timeWindow: '15 minutes', hook: 'preHandler' as const, keyGenerator: refreshKey,
+    },
+  },
 };
 
+/**
+ * Per address, across every email or token. High enough for a whole campus
+ * behind one connection, low enough that guessing gets nowhere.
+ */
+const REFRESH_CEILING = 1000;
+const CREDENTIAL_CEILING = 300;
+
 export async function authRoutes(app: FastifyInstance) {
+  const credentialCeiling = addressCeiling(app, 'credentials', CREDENTIAL_CEILING);
+  const credentialLimits = { ...credentialRateLimit, preHandler: credentialCeiling };
+  const refreshLimits = {
+    ...refreshRateLimit,
+    preHandler: addressCeiling(app, 'refresh', REFRESH_CEILING),
+  };
+
   // POST /auth/signup — public
-  app.post('/signup', credentialRateLimit, async (request, reply) => {
+  app.post('/signup', credentialLimits, async (request, reply) => {
     const body = signUpSchema.parse(request.body);
     // The route limit is per address + email, so a fresh email each time
     // walked straight past it. This caps accounts per address.
@@ -84,7 +108,7 @@ export async function authRoutes(app: FastifyInstance) {
   });
 
   // POST /auth/login — public
-  app.post('/login', credentialRateLimit, async (request, reply) => {
+  app.post('/login', credentialLimits, async (request, reply) => {
     const body = loginSchema.parse(request.body);
     const result = await service.login(
       body.email,
@@ -96,7 +120,7 @@ export async function authRoutes(app: FastifyInstance) {
   });
 
   // POST /auth/refresh — public
-  app.post('/refresh', refreshRateLimit, async (request, reply) => {
+  app.post('/refresh', refreshLimits, async (request, reply) => {
     const body = refreshSchema.parse(request.body);
     const result = await service.refresh(body.refresh_token);
     return reply.send(result);
@@ -206,7 +230,7 @@ export async function authRoutes(app: FastifyInstance) {
 
   // Always 202, regardless of whether the address is registered — a different
   // response for unknown emails would make this an account-existence oracle.
-  app.post('/forgot-password', credentialRateLimit, async (request, reply) => {
+  app.post('/forgot-password', credentialLimits, async (request, reply) => {
     const body = emailOnlySchema.parse(request.body);
     await service.forgotPassword(body.email);
     return reply.status(202).send({

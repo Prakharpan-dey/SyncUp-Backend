@@ -6,6 +6,7 @@ import rateLimit from '@fastify/rate-limit';
 import { env } from './core/config/env.js';
 import { redis } from './core/redis/redis.js';
 import { accountOrIpKey } from './core/security/rate-limit-key.js';
+import { BODY_LIMIT } from './core/validation/limits.js';
 import { errorHandler } from './core/middleware/error-handler.js';
 import { authRoutes } from './modules/auth/auth.routes.js';
 import { accountRoutes } from './modules/account/account.routes.js';
@@ -27,6 +28,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     // bucket shared by all users. The container is only reachable through
     // that proxy, so its X-Forwarded-For can be trusted.
     trustProxy: true,
+    bodyLimit: BODY_LIMIT,
     logger: {
       level: env.LOG_LEVEL,
       // Keep credentials out of logs even if LOG_LEVEL is turned up in production.
@@ -39,6 +41,16 @@ export async function buildApp(): Promise<FastifyInstance> {
           'res.headers["set-cookie"]',
         ],
         censor: '[REDACTED]',
+      },
+      serializers: {
+        // The path only. Emailed links carry their token in the query, and apps
+        // up to 1.0.1 list sessions with a refresh token there; Fastify logs the
+        // whole URL, so both were being written to the log in plain text.
+        req: (request) => ({
+          method: request.method,
+          url: request.url?.split('?')[0],
+          remoteAddress: request.ip,
+        }),
       },
       transport: env.NODE_ENV === 'development'
         ? { target: 'pino-pretty', options: { colorize: true } }
@@ -68,6 +80,12 @@ export async function buildApp(): Promise<FastifyInstance> {
 
   // Global error handler
   app.setErrorHandler(errorHandler);
+  // Fastify's own version logs and echoes the full URL, query included.
+  app.setNotFoundHandler((request, reply) => reply.status(404).send({
+    message: `Route ${request.method}:${request.url.split('?')[0]} not found`,
+    error: 'Not Found',
+    statusCode: 404,
+  }));
 
   // Health check
   app.get('/health', async () => ({ status: 'ok', timestamp: new Date().toISOString() }));

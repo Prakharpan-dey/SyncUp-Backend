@@ -2,6 +2,7 @@ import { and, eq, lt, or, sql } from 'drizzle-orm';
 
 import { db } from '../core/db/drizzle.js';
 import { refreshTokens, authTokens } from '../core/db/schema/index.js';
+import { describeError } from '../core/errors/describe-error.js';
 
 /**
  * Revoked rows are kept briefly so reuse detection can still recognise a
@@ -99,11 +100,11 @@ let timer: NodeJS.Timeout | null = null;
 export function startCleanupSchedule(): void {
   const run = () => {
     void pruneTokens().catch((err) => {
-      console.error('[Cleanup] Sweep failed:', err instanceof Error ? err.message : err);
+      console.error('[Cleanup] Sweep failed:', describeError(err));
     });
     // Separate, so a failure in one sweep never skips the other.
     void pruneFeedItems().catch((err) => {
-      console.error('[Cleanup] Feed prune failed:', err instanceof Error ? err.message : err);
+      console.error('[Cleanup] Feed prune failed:', describeError(err));
     });
   };
 

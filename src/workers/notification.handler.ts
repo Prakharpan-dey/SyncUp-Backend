@@ -103,7 +103,7 @@ export async function handleNotificationJob(data: NotificationJobData) {
   // the in-app notification centre. Only the push is suppressed.
   if (!(await pushAllowed(userId, type))) {
     console.log(
-      `[NotificationWorker] Stored for ${userId}: ${title} ` +
+      `[NotificationWorker] Stored for ${userId}: ${type} ` +
         `(push muted by preference: ${preferenceKeyFor(type)})`,
     );
     return;
@@ -111,7 +111,7 @@ export async function handleNotificationJob(data: NotificationJobData) {
 
   const messaging = await getMessaging();
   if (!messaging) {
-    console.log(`[NotificationWorker] Stored for ${userId}: ${title} (push not configured)`);
+    console.log(`[NotificationWorker] Stored for ${userId}: ${type} (push not configured)`);
     return;
   }
 
@@ -123,7 +123,7 @@ export async function handleNotificationJob(data: NotificationJobData) {
     .where(eq(userDevices.userId, userId));
 
   if (devices.length === 0) {
-    console.log(`[NotificationWorker] Stored for ${userId}: ${title} (no devices)`);
+    console.log(`[NotificationWorker] Stored for ${userId}: ${type} (no devices)`);
     return;
   }
 
@@ -147,7 +147,7 @@ export async function handleNotificationJob(data: NotificationJobData) {
   }
 
   console.log(
-    `[NotificationWorker] Pushed to ${userId}: ${title} ` +
+    `[NotificationWorker] Pushed to ${userId}: ${type} ` +
       `(${response.successCount}/${devices.length} delivered, ${stale.length} stale removed)`,
   );
 }

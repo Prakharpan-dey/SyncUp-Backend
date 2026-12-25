@@ -1,5 +1,6 @@
 import { redis } from '../../core/redis/redis.js';
 import { AppError } from '../../core/errors/app-errors.js';
+import { emailKey } from '../../core/security/rate-limit-key.js';
 
 /**
  * Brute-force guardrails for every place a password is checked: sign-in,
@@ -35,14 +36,13 @@ const IP_FAIL_WINDOW_SECONDS = 15 * 60;
 export const SIGNUP_IP_LIMIT = 10;
 const SIGNUP_IP_WINDOW_SECONDS = 60 * 60;
 
-const normalise = (email: string) => email.trim().toLowerCase();
 /** A caller without a known address still gets counted, just together. */
 const address = (ip?: string) => ip || 'unknown';
 
 export const loginGuardKeys = {
   emailAndIp: (email: string, ip?: string) =>
-    `login:fail:${normalise(email)}:${address(ip)}`,
-  email: (email: string) => `login:fail:${normalise(email)}`,
+    `login:fail:${emailKey(email)}:${address(ip)}`,
+  email: (email: string) => `login:fail:${emailKey(email)}`,
   ip: (ip?: string) => `login:fail-ip:${address(ip)}`,
   signupIp: (ip?: string) => `signup:ip:${address(ip)}`,
 };
@@ -160,5 +160,29 @@ export async function recordSignup(ip?: string): Promise<void> {
     await bump(loginGuardKeys.signupIp(ip), SIGNUP_IP_WINDOW_SECONDS);
   } catch {
     // Not worth failing the request over.
+  }
+}
+
+/** Emails of one kind sent to one address per hour. */
+export const MAIL_LIMIT = 3;
+const MAIL_WINDOW_SECONDS = 60 * 60;
+
+/**
+ * Whether another [kind] email may go to this address, counting it if so.
+ *
+ * Anyone can type someone else's address into "forgot password", and the
+ * request limits are per network, so many networks could bury one inbox.
+ *
+ * Hourly only, on purpose. A daily cap would let an attacker spend it and leave
+ * the owner unable to reset their password until the next day.
+ */
+export async function mailAllowed(kind: 'reset' | 'verify', email: string): Promise<boolean> {
+  const key = `mail:${kind}:${emailKey(email)}`;
+  try {
+    const results = await redis.pipeline().incr(key).expire(key, MAIL_WINDOW_SECONDS, 'NX').exec();
+    return (Number(results?.[0]?.[1]) || 0) <= MAIL_LIMIT;
+  } catch {
+    // An outage must not stop someone getting back into their account.
+    return true;
   }
 }

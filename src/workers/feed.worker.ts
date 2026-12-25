@@ -2,6 +2,7 @@ import { Worker, Job } from 'bullmq';
 import { createWorkerConnection, workerPollingOptions } from '../core/redis/redis.js';
 
 import { createFeedItems, type FeedJob } from './feed.processor.js';
+import { describeError } from '../core/errors/describe-error.js';
 
 const worker = new Worker('feed', async (job: Job<FeedJob>) => {
   const written = await createFeedItems(job.data);
@@ -12,7 +13,7 @@ const worker = new Worker('feed', async (job: Job<FeedJob>) => {
 }, { connection: createWorkerConnection(), ...workerPollingOptions });
 
 worker.on('failed', (job, err) => {
-  console.error(`[FeedWorker] Job ${job?.id} failed:`, err);
+  console.error(`[FeedWorker] Job ${job?.id} failed:`, describeError(err));
 });
 
 export default worker;

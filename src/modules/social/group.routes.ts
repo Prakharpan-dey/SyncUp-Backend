@@ -1,5 +1,6 @@
 import { FastifyInstance } from 'fastify';
 import { authGuard, requireVerifiedEmail } from '../../core/middleware/auth.middleware.js';
+import { assertRoomForGroup } from '../../core/validation/limits.js';
 import {
   idParamSchema,
   groupMemberParamsSchema,
@@ -24,6 +25,7 @@ export async function groupRoutes(app: FastifyInstance) {
 
   app.post('/', async (request, reply) => {
     const body = createGroupSchema.parse(request.body);
+    await assertRoomForGroup(request.userId);
     const group = await service.createGroup(request.userId, body);
     return reply.status(201).send(group);
   });
@@ -74,7 +76,10 @@ export async function groupRoutes(app: FastifyInstance) {
     return reply.send(invites);
   });
 
-  app.post('/:id/invites', async (request, reply) => {
+  app.post('/:id/invites', {
+    // The answer says whether an email has an account, so it is not for bulk use.
+    config: { rateLimit: { max: 30, timeWindow: '1 hour' } },
+  }, async (request, reply) => {
     const { id } = idParamSchema.parse(request.params);
     const body = createGroupInviteSchema.parse(request.body);
     const result = await service.inviteToGroup(id, request.userId, body);

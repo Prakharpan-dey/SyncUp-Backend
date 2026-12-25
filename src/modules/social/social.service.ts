@@ -1,9 +1,12 @@
 import { db } from '../../core/db/drizzle.js';
 import { friendships, users, groups, groupMembers, groupJoinRequests, groupInvites } from '../../core/db/schema/index.js';
-import { eq, and, or, inArray, count, desc } from 'drizzle-orm';
+import { eq, and, or, ne, inArray, count, desc, sql } from 'drizzle-orm';
 import { enqueueNotification } from '../../core/queues/notification.queue.js';
 import { AppError } from '../../core/errors/app-errors.js';
+import { redis } from '../../core/redis/redis.js';
+import { notBlocked } from './blocks.js';
 import crypto from 'crypto';
+import { describeError } from '../../core/errors/describe-error.js';
 
 export class SocialService {
   async getFriends(userId: string) {
@@ -86,11 +89,11 @@ export class SocialService {
         deepLink: '/feed/friends',
       });
     } catch (err) {
-      console.error('[Social] Failed to enqueue friend-request notification:', err);
+      console.error('[Social] Failed to enqueue friend-request notification:', describeError(err));
     }
   }
 
-  async respondToRequest(requestId: string, userId: string, status: 'accepted' | 'blocked') {
+  async respondToRequest(requestId: string, userId: string, status: 'accepted') {
     const [updated] = await db.update(friendships)
       .set({ status, updatedAt: new Date() })
       .where(and(
@@ -139,6 +142,9 @@ export class SocialService {
   async removeFriend(friendshipId: string, userId: string) {
     await db.delete(friendships).where(and(
       eq(friendships.id, friendshipId),
+      // A block is lifted by whoever made it, through unblockUser. Deleting it
+      // here worked for either side, so the blocked person could undo it.
+      ne(friendships.status, 'blocked'),
       or(eq(friendships.requesterId, userId), eq(friendships.addresseeId, userId)),
     ));
   }
@@ -227,7 +233,12 @@ export class SocialService {
    * waiting, so a double tap or a reopened link reads as "pending".
    */
   async joinGroupByToken(inviteToken: string, userId: string) {
-    const [group] = await db.select().from(groups).where(eq(groups.inviteToken, inviteToken)).limit(1);
+    // A block with the owner reads as a dead link, not as a block.
+    const [group] = await db.select().from(groups)
+      .where(and(
+        eq(groups.inviteToken, inviteToken),
+        notBlocked(userId, sql`"groups"."owner_id"`),
+      )).limit(1);
     if (!group) throw new AppError(404, 'Invalid invite link', 'NOT_FOUND');
 
     const [existing] = await db.select().from(groupMembers)
@@ -362,7 +373,7 @@ export class SocialService {
         deepLink: `/feed/groups/${group.id}`,
       })));
     } catch (err) {
-      console.error('[Social] Failed to enqueue member-left notification:', err);
+      console.error('[Social] Failed to enqueue member-left notification:', describeError(err));
     }
   }
 
@@ -391,7 +402,7 @@ export class SocialService {
         deepLink: `/feed/groups/${group.id}`,
       })));
     } catch (err) {
-      console.error('[Social] Failed to enqueue group join-request notification:', err);
+      console.error('[Social] Failed to enqueue group join-request notification:', describeError(err));
     }
   }
 
@@ -405,7 +416,7 @@ export class SocialService {
         deepLink: `/feed/groups/${group.id}`,
       });
     } catch (err) {
-      console.error('[Social] Failed to enqueue join-approved notification:', err);
+      console.error('[Social] Failed to enqueue join-approved notification:', describeError(err));
     }
   }
 
@@ -427,7 +438,10 @@ export class SocialService {
       : target.email !== undefined
         ? eq(users.email, target.email)
         : eq(users.username, target.username ?? '');
-    const [invitee] = await db.select({ id: users.id }).from(users).where(where).limit(1);
+    // Someone on either side of a block looks like nobody at all, so an invite
+    // cannot reach them and does not reveal the block.
+    const [invitee] = await db.select({ id: users.id }).from(users)
+      .where(and(where, notBlocked(callerUserId, sql`"users"."id"`))).limit(1);
     if (!invitee) {
       const how = target.email !== undefined ? 'email' : 'username';
       throw new AppError(404, `No SyncUp account with that ${how}`, 'NOT_FOUND');
@@ -454,8 +468,27 @@ export class SocialService {
       .onConflictDoNothing()
       .returning();
     // A repeat invite is not an error, but must not notify again.
+    if (created && !(await this.inviteAllowed(groupId, invitee.id))) {
+      await db.delete(groupInvites).where(eq(groupInvites.id, created.id));
+      throw new AppError(429, 'They were invited recently. Try again tomorrow.', 'INVITE_COOLDOWN');
+    }
     if (created) await this.notifyInvitee(invitee.id, group, callerUserId);
     return { status: 'invited', user_id: invitee.id };
+  }
+
+  /**
+   * Two invites per person per group per day: the first, and one more in case it
+   * was declined by mistake. Each one is a push, and declining or cancelling
+   * made room for the next, so a group could be used to pester someone.
+   */
+  private async inviteAllowed(groupId: string, inviteeId: string): Promise<boolean> {
+    const key = `invite:${groupId}:${inviteeId}`;
+    try {
+      const results = await redis.pipeline().incr(key).expire(key, 24 * 60 * 60, 'NX').exec();
+      return (Number(results?.[0]?.[1]) || 0) <= 2;
+    } catch {
+      return true;
+    }
   }
 
   /** Invites waiting on [userId], newest first, with enough to show who asked. */
@@ -565,7 +598,7 @@ export class SocialService {
         deepLink: '/feed/groups',
       });
     } catch (err) {
-      console.error('[Social] Failed to enqueue group invite notification:', err);
+      console.error('[Social] Failed to enqueue group invite notification:', describeError(err));
     }
   }
 
@@ -585,7 +618,7 @@ export class SocialService {
         deepLink: `/feed/groups/${group.id}`,
       });
     } catch (err) {
-      console.error('[Social] Failed to enqueue invite-accepted notification:', err);
+      console.error('[Social] Failed to enqueue invite-accepted notification:', describeError(err));
     }
   }
 

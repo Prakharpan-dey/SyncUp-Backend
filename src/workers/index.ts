@@ -16,6 +16,7 @@ import feedWorker from './feed.worker.js';
 import notificationWorker from './notification.worker.js';
 import { startCleanupSchedule, stopCleanupSchedule } from './cleanup.worker.js';
 import { startReminderSchedule, stopReminderSchedule } from './reminder.worker.js';
+import { describeError } from '../core/errors/describe-error.js';
 
 const workers = [
   { name: 'email', worker: emailWorker },
@@ -63,5 +64,5 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 
 // A worker that throws outside a job handler would otherwise die silently.
 process.on('unhandledRejection', (reason) => {
-  console.error('[Workers] Unhandled rejection:', reason);
+  console.error('[Workers] Unhandled rejection:', describeError(reason));
 });

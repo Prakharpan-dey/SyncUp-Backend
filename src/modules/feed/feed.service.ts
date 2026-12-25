@@ -3,6 +3,8 @@ import { feedItems, feedReactions, users } from '../../core/db/schema/index.js';
 import { eq, and, sql, type SQL } from 'drizzle-orm';
 import { enqueueNotification } from '../../core/queues/notification.queue.js';
 import { AppError } from '../../core/errors/app-errors.js';
+import { notBlocked } from '../social/blocks.js';
+import { describeError } from '../../core/errors/describe-error.js';
 
 /** How many plan lines travel in a feed card. */
 
@@ -180,8 +182,13 @@ export class FeedService {
    * Throws 404 unless the user may see this feed item — the same rule the feed
    * uses. 404 rather than 403 so feed item ids cannot be probed for existence.
    * One query; it used to load every friend and group id first.
+   *
+   * Reacting also needs [respectBlocks]: sharing a group does not undo a block.
+   * Reporting must not, or blocking someone would be a way to avoid a report.
    */
-  async assertCanAccessItem(feedItemId: string, userId: string) {
+  async assertCanAccessItem(
+    feedItemId: string, userId: string, { respectBlocks = false } = {},
+  ) {
     const rows = (await db.execute(sql`
       SELECT 1 FROM feed_items fi
       WHERE fi.id = ${feedItemId} AND (
@@ -199,6 +206,7 @@ export class FeedService {
           WHERE gm.group_id = fi.group_id AND gm.user_id = ${userId}
         ))
       )
+      ${respectBlocks ? sql`AND ${notBlocked(userId, sql`fi.user_id`)}` : sql``}
       LIMIT 1
     `)) as unknown as unknown[];
 
@@ -251,7 +259,7 @@ export class FeedService {
    * row actually went in or out, so a double tap cannot double-count.
    */
   async react(feedItemId: string, userId: string, emoji: string) {
-    await this.assertCanAccessItem(feedItemId, userId);
+    await this.assertCanAccessItem(feedItemId, userId, { respectBlocks: true });
 
     const mineWhere = and(
       eq(feedReactions.feedItemId, feedItemId),
@@ -338,7 +346,7 @@ export class FeedService {
         deepLink: '/feed',
       });
     } catch (err) {
-      console.error('[Feed] Failed to enqueue interaction notification:', err);
+      console.error('[Feed] Failed to enqueue interaction notification:', describeError(err));
     }
   }
   /**

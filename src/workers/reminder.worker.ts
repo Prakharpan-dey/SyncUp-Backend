@@ -3,6 +3,7 @@ import { and, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../core/db/drizzle.js';
 import { enqueueNotification } from '../core/queues/notification.queue.js';
 import { notifications, tasks } from '../core/db/schema/index.js';
+import { describeError } from '../core/errors/describe-error.js';
 
 /**
  * Produces the two scheduled notification types.
@@ -196,7 +197,7 @@ export async function runReminderSweep(): Promise<void> {
   const results = await Promise.allSettled([sendTaskReminders(), sendAttendanceWarnings()]);
   for (const r of results) {
     if (r.status === 'rejected') {
-      console.error('[Reminders] Sweep failed:', r.reason instanceof Error ? r.reason.message : r.reason);
+      console.error('[Reminders] Sweep failed:', describeError(r.reason));
     }
   }
 }

@@ -1,6 +1,7 @@
 import { FastifyError, FastifyReply, FastifyRequest } from 'fastify';
 import { AppError } from '../errors/app-errors.js';
 import { ZodError } from 'zod';
+import { describeError } from '../errors/describe-error.js';
 
 export function errorHandler(
   error: FastifyError,
@@ -56,8 +57,9 @@ export function errorHandler(
     });
   }
 
-  // Unknown errors — log full error, return generic message
-  request.log.error(error);
+  // Unknown errors — described without their values, which can be someone's
+  // email or password hash. The caller gets a generic message.
+  request.log.error({ err: describeError(error) }, 'Request failed');
   return reply.status(500).send({
     message: 'Internal server error',
     code: 'INTERNAL_ERROR',

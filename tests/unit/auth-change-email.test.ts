@@ -102,7 +102,7 @@ describe('changing your email', () => {
     dbMock.queueRows([account()]);
 
     await expect(auth.changeEmail(USER, NEW, 'wrong', '203.0.113.7'))
-      .rejects.toMatchObject({ statusCode: 401 });
+      .rejects.toMatchObject({ statusCode: 403, code: 'INCORRECT_PASSWORD' });
     expect(redis.pipeline).toHaveBeenCalled(); // the counters were bumped
     expect(dbMock.called('update')).toBe(false);
     expect(enqueueEmail).not.toHaveBeenCalled();

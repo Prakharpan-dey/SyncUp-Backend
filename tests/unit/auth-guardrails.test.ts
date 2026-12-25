@@ -210,14 +210,14 @@ describe('password checks feed the lockout', () => {
     comparePassword.mockResolvedValue(false);
 
     await expect(auth.changePassword(USER, 'wrong', 'NewPass!2026x', ATTACKER))
-      .rejects.toMatchObject({ statusCode: 401 });
+      .rejects.toMatchObject({ statusCode: 403, code: 'INCORRECT_PASSWORD' });
     expect(store.get(keys.emailAndIp(EMAIL, ATTACKER))).toBe(1);
   });
 
   it('deleting in the app counts a wrong password, and respects the lock', async () => {
     dbMock.queueRows([account]);
     comparePassword.mockResolvedValue(false);
-    await expect(auth.deleteAccount(USER, 'wrong', ATTACKER)).rejects.toMatchObject({ statusCode: 401 });
+    await expect(auth.deleteAccount(USER, 'wrong', ATTACKER)).rejects.toMatchObject({ statusCode: 403, code: 'INCORRECT_PASSWORD' });
     expect(store.get(keys.emailAndIp(EMAIL, ATTACKER))).toBe(1);
 
     store.set(keys.emailAndIp(EMAIL, ATTACKER), guard.EMAIL_IP_FAIL_LIMIT);

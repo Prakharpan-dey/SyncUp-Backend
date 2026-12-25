@@ -18,17 +18,28 @@ export type FeedJob = {
  * For a completed task it first checks the task is still done and has no post
  * yet. Ticking and un-ticking used to add a post every time — and a job can run
  * after the task was already un-ticked. Returns how many rows went in.
+ *
+ * The task row stays locked from that check until the post is in. Un-ticking
+ * takes the same lock before it removes the post, so it either stops this one
+ * or finds it. Without that, a quick un-tick landed in between and left
+ * "Completed a task" in friends' feeds for good.
  */
 export async function createFeedItems(job: FeedJob): Promise<number> {
+  return db.transaction((tx) => writeFeedItems(tx, job));
+}
+
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+async function writeFeedItems(tx: Transaction, job: FeedJob): Promise<number> {
   const { userId, actorName, type, title, summary, metadata } = job;
   const taskId = typeof metadata?.task_id === 'string' ? metadata.task_id : null;
 
   if (type === 'task_completed' && taskId) {
-    const [task] = await db.select({ status: tasks.status }).from(tasks)
-      .where(eq(tasks.id, taskId)).limit(1);
+    const [task] = await tx.select({ status: tasks.status }).from(tasks)
+      .where(eq(tasks.id, taskId)).for('update').limit(1);
     if (!task || task.status !== 'completed') return 0;
 
-    const [already] = await db.select({ id: feedItems.id }).from(feedItems)
+    const [already] = await tx.select({ id: feedItems.id }).from(feedItems)
       .where(and(
         eq(feedItems.userId, userId),
         eq(feedItems.type, 'task_completed'),
@@ -57,7 +68,7 @@ export async function createFeedItems(job: FeedJob): Promise<number> {
   // One row per group the author belongs to. getFeed's groups tab filters on
   // (visibility = 'group' AND group_id IN <my groups>), and group_id holds a
   // single value, so one row cannot serve several groups.
-  const memberships = await db
+  const memberships = await tx
     .select({ groupId: groupMembers.groupId })
     .from(groupMembers)
     .where(eq(groupMembers.userId, userId));
@@ -66,6 +77,6 @@ export async function createFeedItems(job: FeedJob): Promise<number> {
     rows.push({ ...base, visibility: 'group', groupId });
   }
 
-  await db.insert(feedItems).values(rows);
+  await tx.insert(feedItems).values(rows);
   return rows.length;
 }

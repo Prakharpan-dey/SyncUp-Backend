@@ -10,7 +10,10 @@ import { AppError } from '../../core/errors/app-errors.js';
 import { env } from '../../core/config/env.js';
 import { AuthTokenService } from './auth-token.service.js';
 import { verificationEmail, passwordResetEmail, emailChangedNotice } from './emails/templates.js';
-import { assertNotLockedOut, clearLoginFailures, recordLoginFailure } from './login-guard.js';
+import {
+  assertNotLockedOut, clearLoginFailures, mailAllowed, recordLoginFailure,
+} from './login-guard.js';
+import { describeError } from '../../core/errors/describe-error.js';
 
 /** The transaction handle Drizzle hands to `db.transaction`. */
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -40,10 +43,21 @@ function dummyPasswordHash(): Promise<string> {
   return dummyHashPromise;
 }
 
+/**
+ * A signed-in user got their own password wrong while confirming something.
+ *
+ * 403, not 401. The app takes a 401 to mean its session needs refreshing, so it
+ * refreshed and sent the same wrong password again: one typo spent two of the
+ * attempts allowed before the account locks.
+ */
+const incorrectPassword = () => new AppError(403, 'Incorrect password', 'INCORRECT_PASSWORD');
+
 /** Postgres unique-constraint violation. */
 function isUniqueViolation(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error
-    && (error as { code?: string }).code === '23505';
+  // Drizzle wraps the driver's error, so the code is on `cause`. Looking only at
+  // the outer one never matched, and the loser of a race got a 500.
+  const e = error as { code?: string; cause?: { code?: string } } | null | undefined;
+  return (e?.code ?? e?.cause?.code) === '23505';
 }
 
 /**
@@ -127,7 +141,7 @@ export class AuthService {
     // already able to use tasks and attendance; verification only gates the
     // social surface, and they can request a new link at any time.
     void this.sendVerificationEmail(user).catch((err) => {
-      console.error('[Auth] Failed to enqueue verification email:', err);
+      console.error('[Auth] Failed to enqueue verification email:', describeError(err));
     });
 
     return {
@@ -432,7 +446,7 @@ export class AuthService {
       const valid = await comparePassword(password, user.passwordHash);
       if (!valid) {
         await recordLoginFailure(user.email, ip);
-        throw new AppError(401, 'Incorrect password', 'UNAUTHORIZED');
+        throw incorrectPassword();
       }
     }
 
@@ -542,6 +556,10 @@ export class AuthService {
   // ── Email verification ──
 
   private async sendVerificationEmail(user: typeof users.$inferSelect) {
+    // Before issuing: a new link cancels the last one, so dropping the email
+    // afterwards would leave the user with no working link at all.
+    if (!(await mailAllowed('verify', user.email))) return;
+
     const raw = await this.authTokens.issue(user.id, 'email_verify');
     const url = buildEmailLink('verify-email', raw);
     const { subject, html } = verificationEmail({
@@ -593,7 +611,10 @@ export class AuthService {
     // An OAuth-only account has no password to reset. Treated as a silent
     // no-op for the same reason: responding differently would leak how the
     // account was created.
-    if (user?.passwordHash) {
+    //
+    // Past the hourly cap it is dropped just as silently, and before a new link
+    // is issued, so the one already in the inbox keeps working.
+    if (user?.passwordHash && (await mailAllowed('reset', user.email))) {
       const raw = await this.authTokens.issue(user.id, 'password_reset');
       const url = buildEmailLink('reset-password', raw);
       const { subject, html } = passwordResetEmail({
@@ -639,7 +660,7 @@ export class AuthService {
     const valid = await comparePassword(currentPassword, user.passwordHash);
     if (!valid) {
       await recordLoginFailure(user.email, ip);
-      throw new AppError(401, 'Incorrect password', 'UNAUTHORIZED');
+      throw incorrectPassword();
     }
 
     if (await comparePassword(newPassword, user.passwordHash)) {
@@ -678,7 +699,7 @@ export class AuthService {
     const valid = await comparePassword(password, user.passwordHash);
     if (!valid) {
       await recordLoginFailure(user.email, ip);
-      throw new AppError(401, 'Incorrect password', 'UNAUTHORIZED');
+      throw incorrectPassword();
     }
 
     if (newEmail === user.email) {

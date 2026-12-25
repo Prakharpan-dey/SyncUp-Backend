@@ -66,3 +66,31 @@ describe('the group feed', () => {
     expect(query).toMatch(/b\.addressee_id = \$\d+ AND b\.requester_id = feed_items\.user_id/);
   });
 });
+
+/** Sharing a group used to reach past a block, in either direction. */
+describe('blocks inside groups', () => {
+  const whereOf = (n = 0) =>
+    render(dbMock.trace.filter((c) => c.method === 'where')[n].args[0]);
+
+  it('makes a join code look invalid', async () => {
+    dbMock.queueRows([]);
+    await expect(new SocialService().joinGroupByToken('code', ME)).rejects.toMatchObject({ statusCode: 404 });
+    expect(whereOf()).toContain("b.status = 'blocked'");
+  });
+
+  it('stops a reaction but not a report', async () => {
+    const query = () => render(dbMock.trace.find((c) => c.method === 'execute')!.args[0]);
+    await expect(new FeedService().react('p1', ME, 'x')).rejects.toMatchObject({ statusCode: 404 });
+    expect(query()).toContain("b.status = 'blocked'");
+
+    dbMock.reset();
+    await expect(new FeedService().assertCanAccessItem('p1', ME)).rejects.toMatchObject({ statusCode: 404 });
+    expect(query()).not.toContain("b.status = 'blocked'");
+  });
+
+  /** Anyone named on the row could delete it, the blocked person included. */
+  it('never deletes a block by unfriending', async () => {
+    await new SocialService().removeFriend('f1', ME);
+    expect(whereOf()).toMatch(/"status" <> \$\d/);
+  });
+});

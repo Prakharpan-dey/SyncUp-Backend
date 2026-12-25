@@ -3,6 +3,7 @@ import { tasks, users } from '../../core/db/schema/index.js';
 import { eq, and, desc, asc, sql } from 'drizzle-orm';
 import { enqueueFeedItem } from '../../core/queues/feed.queue.js';
 import { AppError } from '../../core/errors/app-errors.js';
+import { describeError } from '../../core/errors/describe-error.js';
 
 type TaskInsert = typeof tasks.$inferInsert;
 
@@ -42,9 +43,9 @@ export class TasksService {
 
   async createTask(userId: string, data: {
     id?: string;
-    title: string; description?: string; due_date?: string;
-    priority?: string; tags?: string[]; sharing_override?: string;
-    due_time?: string; series_id?: string;
+    title: string; description?: string | null; due_date?: string | null;
+    priority?: string; tags?: string[]; sharing_override?: string | null;
+    due_time?: string | null; series_id?: string | null;
   }) {
     const [task] = await db.insert(tasks).values({
       // Absent leaves the column default, which generates one.
@@ -106,19 +107,45 @@ export class TasksService {
     if (!deleted) throw new AppError(404, 'Task not found', 'NOT_FOUND');
   }
 
-  async toggleTask(taskId: string, userId: string) {
-    const [task] = await db.select().from(tasks)
-      .where(and(eq(tasks.id, taskId), eq(tasks.userId, userId))).limit(1);
-    if (!task) throw new AppError(404, 'Task not found', 'NOT_FOUND');
+  /**
+   * Ticks or un-ticks a task.
+   *
+   * With [target.completed] it moves to that state and does nothing if already
+   * there, so a repeat is harmless: no second feed post, and the time of the
+   * first tick is kept. Without it, it flips, as older apps expect.
+   *
+   * The row is locked while deciding. Two requests at once used to read the
+   * same state and both act on it.
+   */
+  async toggleTask(
+    taskId: string,
+    userId: string,
+    target: { completed?: boolean; completedAt?: string } = {},
+  ) {
+    const { updated, changed } = await db.transaction(async (tx) => {
+      const [task] = await tx.select().from(tasks)
+        .where(and(eq(tasks.id, taskId), eq(tasks.userId, userId)))
+        .for('update').limit(1);
+      if (!task) throw new AppError(404, 'Task not found', 'NOT_FOUND');
 
-    const newStatus = task.status === 'pending' ? 'completed' : 'pending';
-    const [updated] = await db.update(tasks).set({
-      status: newStatus,
-      completedAt: newStatus === 'completed' ? new Date() : null,
-      updatedAt: new Date(),
-    }).where(eq(tasks.id, taskId)).returning();
+      const wanted = target.completed ?? task.status === 'pending';
+      const newStatus = wanted ? ('completed' as const) : ('pending' as const);
+      if (newStatus === task.status) return { updated: task, changed: false };
 
-    if (newStatus === 'completed') {
+      // A phone clock can run ahead; nothing was ticked in the future.
+      const now = Date.now();
+      const tickedAt = target.completedAt ? Date.parse(target.completedAt) : now;
+      const [row] = await tx.update(tasks).set({
+        status: newStatus,
+        completedAt: wanted ? new Date(Math.min(tickedAt, now)) : null,
+        updatedAt: new Date(now),
+      }).where(eq(tasks.id, taskId)).returning();
+      return { updated: row, changed: true };
+    });
+
+    if (!changed) return this.serialize(updated);
+
+    if (updated.status === 'completed') {
       void this.publishCompletion(userId, updated);
     } else {
       // Un-ticking takes the post back down, so ticking on and off cannot
@@ -141,7 +168,7 @@ export class TasksService {
           AND metadata->>'task_id' = ${taskId}
       `);
     } catch (err) {
-      console.error('[Tasks] Failed to retract feed item:', err);
+      console.error('[Tasks] Failed to retract feed item:', describeError(err));
     }
   }
 
@@ -186,7 +213,7 @@ export class TasksService {
         metadata: { task_id: task.id },
       });
     } catch (err) {
-      console.error('[Tasks] Failed to enqueue feed item:', err);
+      console.error('[Tasks] Failed to enqueue feed item:', describeError(err));
     }
   }
 

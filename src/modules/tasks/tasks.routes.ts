@@ -1,8 +1,11 @@
 import { FastifyInstance } from 'fastify';
 import { authGuard } from '../../core/middleware/auth.middleware.js';
+import { assertRoomForTask } from '../../core/validation/limits.js';
 import { idParamSchema } from '../../core/validation/params.js';
 import { TasksService } from './tasks.service.js';
-import { createTaskSchema, updateTaskSchema, taskQuerySchema } from './tasks.schema.js';
+import {
+  createTaskSchema, updateTaskSchema, taskQuerySchema, toggleTaskSchema,
+} from './tasks.schema.js';
 
 const service = new TasksService();
 
@@ -17,6 +20,7 @@ export async function taskRoutes(app: FastifyInstance) {
 
   app.post('/', async (request, reply) => {
     const body = createTaskSchema.parse(request.body);
+    await assertRoomForTask(request.userId, body.id);
     const task = await service.createTask(request.userId, body);
     return reply.status(201).send(task);
   });
@@ -42,7 +46,10 @@ export async function taskRoutes(app: FastifyInstance) {
 
   app.post('/:id/toggle', async (request, reply) => {
     const { id } = idParamSchema.parse(request.params);
-    const task = await service.toggleTask(id, request.userId);
+    const { completed, completed_at } = toggleTaskSchema.parse(request.body ?? {});
+    const task = await service.toggleTask(id, request.userId, {
+      completed, completedAt: completed_at,
+    });
     return reply.send(task);
   });
 

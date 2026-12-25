@@ -1,5 +1,6 @@
 import { FastifyInstance } from 'fastify';
 import { authGuard, requireVerifiedEmail } from '../../core/middleware/auth.middleware.js';
+import { PLAN_BODY_LIMIT } from '../../core/validation/limits.js';
 import { idParamSchema } from '../../core/validation/params.js';
 import { FeedService } from './feed.service.js';
 import { feedQuerySchema, reactSchema, sharePlanSchema } from './feed.schema.js';
@@ -22,7 +23,7 @@ export async function feedRoutes(app: FastifyInstance) {
   // The only write path into the feed other than completing a task. Returns the
   // stored item so the client can confirm what was actually published rather
   // than assuming.
-  app.post('/plan', async (request, reply) => {
+  app.post('/plan', { bodyLimit: PLAN_BODY_LIMIT }, async (request, reply) => {
     const body = sharePlanSchema.parse(request.body);
     const item = await service.shareDailyPlan(request.userId, body);
     return reply.status(201).send(item);

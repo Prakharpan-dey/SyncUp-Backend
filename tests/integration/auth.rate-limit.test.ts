@@ -5,11 +5,12 @@ import rateLimit from '@fastify/rate-limit';
 import { errorHandler } from '../../src/core/middleware/error-handler.js';
 import { AppError } from '../../src/core/errors/app-errors.js';
 
-const { login } = vi.hoisted(() => ({ login: vi.fn() }));
+const { login, refresh } = vi.hoisted(() => ({ login: vi.fn(), refresh: vi.fn() }));
 
 vi.mock('../../src/modules/auth/auth.service.js', () => ({
   AuthService: class {
     login = login;
+    refresh = refresh;
   },
 }));
 vi.mock('../../src/core/middleware/auth.middleware.js', () => ({
@@ -43,6 +44,14 @@ const attempt = (email: string) =>
   });
 
 describe('the sign-in rate limit', () => {
+  /** The limiter sees the body before validation, so this used to be a 500. */
+  it('answers a malformed email with 422, not a server error', async () => {
+    const res = await app.inject({
+      method: 'POST', url: '/auth/login', payload: { email: { a: 1 }, password: 'x' },
+    });
+    expect(res.statusCode).toBe(422);
+  });
+
   it('stops the sixth attempt at one email from one address', async () => {
     for (let i = 0; i < 5; i++) {
       expect((await attempt('rhea@example.com')).statusCode).toBe(401);
@@ -66,5 +75,26 @@ describe('the sign-in rate limit', () => {
       undefined,
       expect.any(String),
     );
+  });
+});
+
+/**
+ * Refreshing used to share 20 attempts per address. Behind one campus
+ * connection the 21st phone got a 429, and the app signed it out.
+ */
+describe('the refresh rate limit', () => {
+  const send = (token: string) =>
+    app.inject({ method: 'POST', url: '/auth/refresh', payload: { refresh_token: token } });
+
+  beforeEach(() => refresh.mockResolvedValue({ access_token: 'a', refresh_token: 'r' }));
+
+  it('lets every phone on one network refresh', async () => {
+    for (let i = 0; i < 40; i++) expect((await send(`phone-${i}`)).statusCode).toBe(200);
+  });
+
+  it('stops one token being sent over and over', async () => {
+    for (let i = 0; i < 10; i++) expect((await send('same')).statusCode).toBe(200);
+    expect((await send('same')).statusCode).toBe(429);
+    expect((await send('another phone')).statusCode).toBe(200);
   });
 });

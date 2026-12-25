@@ -33,15 +33,15 @@ export function serializeSeries(row: typeof taskSeries.$inferSelect) {
 interface SeriesInput {
   id?: string;
   title?: string;
-  description?: string;
+  description?: string | null;
   priority?: string;
   tags?: string[];
   weekdays?: string;
-  due_time?: string;
+  due_time?: string | null;
   starts_on?: string;
-  ends_on?: string;
+  ends_on?: string | null;
   active?: boolean;
-  generated_through?: string;
+  generated_through?: string | null;
 }
 
 export class TaskSeriesService {

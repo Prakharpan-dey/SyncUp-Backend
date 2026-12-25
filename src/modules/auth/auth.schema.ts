@@ -1,5 +1,8 @@
 import { z } from 'zod';
 
+/** The longest address mail systems accept (RFC 5321); the column holds 255. */
+const MAX_EMAIL_LENGTH = 254;
+
 /**
  * Email addresses are lowercased and trimmed at the edge.
  *
@@ -8,7 +11,8 @@ import { z } from 'zod';
  * "Satyam@gmail.com" is rejected when they later type "satyam@gmail.com", and
  * signing up again silently creates a second account.
  */
-const emailField = z.string().trim().toLowerCase().pipe(z.string().email('Invalid email'));
+const emailField = z.string().trim().max(MAX_EMAIL_LENGTH, 'Invalid email')
+  .toLowerCase().pipe(z.string().email('Invalid email'));
 
 /**
  * bcrypt silently truncates input at 72 bytes: without a cap, the tail of a
@@ -86,7 +90,7 @@ export const loginSchema = z.object({
 });
 
 export const refreshSchema = z.object({
-  refresh_token: z.string().min(1),
+  refresh_token: z.string().min(1).max(255),
 });
 
 /** Account deletion is irreversible, so it re-authenticates. */

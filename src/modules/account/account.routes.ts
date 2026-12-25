@@ -2,6 +2,7 @@ import { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
 
 import { AppError } from '../../core/errors/app-errors.js';
+import { addressCeiling, emailKey } from '../../core/security/rate-limit-key.js';
 import { AuthService } from '../auth/auth.service.js';
 import {
   deleteAccountFormPage,
@@ -21,7 +22,7 @@ const service = new AuthService();
  */
 
 const deleteFormSchema = z.object({
-  email: z.string().trim().toLowerCase().pipe(z.string().email()),
+  email: z.string().trim().max(254).toLowerCase().pipe(z.string().email()),
   password: z.string().min(1).max(1024),
   confirm: z.string(),
 });
@@ -41,6 +42,7 @@ export async function accountRoutes(app: FastifyInstance) {
   });
 
   app.post('/delete', {
+    preHandler: addressCeiling(app, 'credentials', 300),
     // Unauthenticated and destructive, so it gets the same tight budget as the
     // credential endpoints. Keyed on IP plus email so one attacker cannot
     // exhaust a shared-NAT IP's allowance for everyone behind it.
@@ -51,8 +53,8 @@ export async function accountRoutes(app: FastifyInstance) {
         // After the form body is parsed, or the email in the key is empty.
         hook: 'preHandler' as const,
         keyGenerator: (request: { ip: string; body?: unknown }) => {
-          const email = (request.body as { email?: string } | undefined)?.email ?? '';
-          return `delete:${request.ip}:${email.toLowerCase()}`;
+          const email = (request.body as { email?: unknown } | undefined)?.email;
+          return `delete:${request.ip}:${emailKey(email)}`;
         },
       },
     },
