@@ -4,6 +4,24 @@ import { eq, and, inArray } from 'drizzle-orm';
 import { classesNeeded, safeToSkip } from '../../core/utils/attendance.js';
 import { AppError } from '../../core/errors/app-errors.js';
 
+export function serializeSession(s: typeof attendanceSessions.$inferSelect) {
+  return {
+    id: s.id, subject_id: s.subjectId, session_date: s.sessionDate,
+    status: s.status, created_at: s.createdAt.toISOString(),
+    updated_at: s.updatedAt.toISOString(),
+  };
+}
+
+/** The subject itself, without the figures `listSubjects` works out from its classes. */
+export function serializeSubject(s: typeof subjects.$inferSelect) {
+  return {
+    id: s.id, user_id: s.userId, name: s.name, code: s.code,
+    threshold_pct: s.thresholdPct,
+    created_at: s.createdAt.toISOString(),
+    updated_at: s.updatedAt.toISOString(),
+  };
+}
+
 export class AttendanceService {
   async listSubjects(userId: string) {
     const subjectList = await db.select().from(subjects)
@@ -98,11 +116,7 @@ export class AttendanceService {
 
     const sessions = await db.select().from(attendanceSessions)
       .where(eq(attendanceSessions.subjectId, subjectId));
-    return sessions.map(s => ({
-      id: s.id, subject_id: s.subjectId, session_date: s.sessionDate,
-      status: s.status, created_at: s.createdAt.toISOString(),
-      updated_at: s.updatedAt.toISOString(),
-    }));
+    return sessions.map(serializeSession);
   }
 
   async logSession(subjectId: string, userId: string, data: { id?: string; session_date: string; status: 'present' | 'absent' }) {
@@ -117,9 +131,7 @@ export class AttendanceService {
       target: [attendanceSessions.subjectId, attendanceSessions.sessionDate],
       set: { status: data.status, updatedAt: new Date(), ...(data.id ? { id: data.id } : {}) },
     }).returning();
-    return { id: session.id, subject_id: session.subjectId, session_date: session.sessionDate,
-      status: session.status, created_at: session.createdAt.toISOString(),
-      updated_at: session.updatedAt.toISOString() };
+    return serializeSession(session);
   }
 
   async deleteSession(subjectId: string, sessionId: string, userId: string) {

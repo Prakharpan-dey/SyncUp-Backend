@@ -21,6 +21,11 @@ The API only ever enqueues; nothing long-running happens in a request. If the
 worker process is not running, jobs queue up in Redis and nothing is delivered —
 no emails, no push notifications, no feed items.
 
+Setting `RUN_WORKERS=true` on the API runs the workers inside it instead, so one
+service does both. It is off by default. That is one service less to pay for, but
+a crash in either then stops both. Both at once is safe: each job is still done
+once.
+
 The workers are:
 
 - **email** — verification and password-reset mail, over Resend's HTTP API
@@ -66,6 +71,7 @@ all of them; the essentials:
 | `FIREBASE_SERVICE_ACCOUNT` | for push | Service account JSON on one line. Worker only |
 | `REPORTS_EMAIL` | no | Support inbox that in-app reports are mailed to. Unset, reports are stored but not mailed |
 | `DATABASE_POOL_MAX` | no | Per instance, default 10 |
+| `RUN_WORKERS` | no | `true` runs the workers inside the API; default `false`. The API then needs the email and push credentials too |
 
 Without Firebase credentials notifications are still stored, just not pushed.
 Without email credentials the email jobs are consumed and skipped. Both cases

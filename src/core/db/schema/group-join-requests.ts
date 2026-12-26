@@ -1,4 +1,4 @@
-import { pgTable, uuid, timestamp, unique, index } from 'drizzle-orm/pg-core';
+import { pgTable, uuid, timestamp, unique } from 'drizzle-orm/pg-core';
 import { users } from './users.js';
 import { groups } from './groups.js';
 
@@ -20,6 +20,6 @@ export const groupJoinRequests = pgTable('group_join_requests', {
   userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 }, (table) => [
+  // Leads with group_id, so it serves listing a group's requests too.
   unique('uq_group_join_request').on(table.groupId, table.userId),
-  index('idx_group_join_requests_group_id').on(table.groupId),
 ]);

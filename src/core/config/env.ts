@@ -9,6 +9,11 @@ const envSchema = z.object({
     DATABASE_URL: z.string().url(),
     REDIS_URL: z.string().url(),
 
+    // Whether this process also does the workers' job: email, push, feed posts
+    // and the daily timers. Off, they need a process of their own
+    // (`npm run worker`). Running both is safe, only pointless.
+    RUN_WORKERS: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+
     JWT_ACCESS_SECRET: z.string().min(32),
     JWT_ACCESS_EXPIRY: z.string().default('15m'),
     JWT_REFRESH_EXPIRY_DAYS: z.coerce.number().default(30),

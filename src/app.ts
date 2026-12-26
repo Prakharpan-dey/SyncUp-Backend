@@ -6,12 +6,14 @@ import rateLimit from '@fastify/rate-limit';
 import { env } from './core/config/env.js';
 import { redis } from './core/redis/redis.js';
 import { accountOrIpKey } from './core/security/rate-limit-key.js';
+import { reportTimings } from './core/timing/request-timing.js';
 import { BODY_LIMIT } from './core/validation/limits.js';
 import { errorHandler } from './core/middleware/error-handler.js';
 import { authRoutes } from './modules/auth/auth.routes.js';
 import { accountRoutes } from './modules/account/account.routes.js';
 import { legalRoutes } from './modules/legal/legal.routes.js';
 import { reportRoutes } from './modules/reports/reports.routes.js';
+import { syncRoutes } from './modules/sync/sync.routes.js';
 import { userRoutes } from './modules/users/users.routes.js';
 import { taskRoutes } from './modules/tasks/tasks.routes.js';
 import { taskSeriesRoutes } from './modules/task-series/task-series.routes.js';
@@ -58,6 +60,9 @@ export async function buildApp(): Promise<FastifyInstance> {
     },
   });
 
+  // First, so the rate limiter's own trip to Redis is counted.
+  reportTimings(app);
+
   // Security plugins
   await app.register(cors, { origin: false });
   await app.register(helmet);
@@ -100,6 +105,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(taskRoutes, { prefix: '/tasks' });
   await app.register(taskSeriesRoutes, { prefix: '/task-series' });
   await app.register(attendanceRoutes, { prefix: '/subjects' });
+  await app.register(syncRoutes, { prefix: '/sync' });
   await app.register(socialRoutes, { prefix: '/friends' });
   await app.register(groupRoutes, { prefix: '/groups' });
   await app.register(feedRoutes, { prefix: '/feed' });

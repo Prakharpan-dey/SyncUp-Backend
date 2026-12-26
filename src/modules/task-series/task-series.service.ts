@@ -4,13 +4,6 @@ import { AppError } from '../../core/errors/app-errors.js';
 import { db } from '../../core/db/drizzle.js';
 import { taskSeries, tasks } from '../../core/db/schema/index.js';
 
-/**
- * Module-level, not a method.
- *
- * `TasksService.serialize` is a private method used as a bare `.map(this.serialize)`
- * callback, which works only because it happens to touch nothing on `this`. A
- * plain function makes that safe by construction rather than by luck.
- */
 export function serializeSeries(row: typeof taskSeries.$inferSelect) {
   return {
     id: row.id,

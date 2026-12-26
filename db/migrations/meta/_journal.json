@@ -71,6 +71,20 @@
       "when": 1798204189850,
       "tag": "0009_sessions_and_reminders",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1798291088597,
+      "tag": "0010_housekeeping",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1798291174124,
+      "tag": "0011_deletions",
+      "breakpoints": true
     }
   ]
 }

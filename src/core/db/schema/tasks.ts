@@ -42,6 +42,7 @@ export const tasks = pgTable('tasks', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 }, (table) => [
-  index('idx_tasks_user_id').on(table.userId),
+  // By user, and within one by what changed last, for an app catching up.
+  index('idx_tasks_user_updated').on(table.userId, table.updatedAt),
   index('idx_tasks_series_id').on(table.seriesId),
 ]);

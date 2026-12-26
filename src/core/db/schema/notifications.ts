@@ -18,4 +18,6 @@ export const notifications = pgTable('notifications', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 }, (table) => [
   index('idx_notifications_user_read').on(table.userId, table.isRead),
+  // The list: one person's newest fifty.
+  index('idx_notifications_user_created').on(table.userId, table.createdAt.desc()),
 ]);

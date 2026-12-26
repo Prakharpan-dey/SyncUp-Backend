@@ -26,6 +26,25 @@ export function effectiveSharing(
   return 'all';
 }
 
+export function serializeTask(task: typeof tasks.$inferSelect) {
+  return {
+    id: task.id,
+    user_id: task.userId,
+    title: task.title,
+    description: task.description,
+    due_date: task.dueDate,
+    priority: task.priority,
+    status: task.status,
+    tags: task.tags ?? [],
+    sharing_override: task.sharingOverride,
+    series_id: task.seriesId,
+    due_time: task.dueTime,
+    completed_at: task.completedAt?.toISOString() ?? null,
+    created_at: task.createdAt.toISOString(),
+    updated_at: task.updatedAt.toISOString(),
+  };
+}
+
 export class TasksService {
   async listTasks(userId: string, filters?: { status?: string; priority?: string }) {
     const conditions = [eq(tasks.userId, userId)];
@@ -38,7 +57,7 @@ export class TasksService {
       .where(and(...conditions))
       .orderBy(desc(tasks.createdAt));
 
-    return result.map(this.serialize);
+    return result.map(serializeTask);
   }
 
   async createTask(userId: string, data: {
@@ -66,7 +85,7 @@ export class TasksService {
       .onConflictDoNothing()
       .returning();
 
-    if (task) return this.serialize(task);
+    if (task) return serializeTask(task);
 
     // Nothing inserted: the id already exists. Return the caller's own row so
     // the retry is idempotent — and refuse if the id belongs to someone else,
@@ -74,14 +93,14 @@ export class TasksService {
     const [existing] = await db.select().from(tasks)
       .where(and(eq(tasks.id, data.id!), eq(tasks.userId, userId))).limit(1);
     if (!existing) throw new AppError(409, 'Task id already in use', 'CONFLICT');
-    return this.serialize(existing);
+    return serializeTask(existing);
   }
 
   async getTask(taskId: string, userId: string) {
     const [task] = await db.select().from(tasks)
       .where(and(eq(tasks.id, taskId), eq(tasks.userId, userId))).limit(1);
     if (!task) throw new AppError(404, 'Task not found', 'NOT_FOUND');
-    return this.serialize(task);
+    return serializeTask(task);
   }
 
   async updateTask(taskId: string, userId: string, data: Record<string, unknown>) {
@@ -105,7 +124,7 @@ export class TasksService {
     const [updated] = await db.update(tasks).set(updateData)
       .where(and(eq(tasks.id, taskId), eq(tasks.userId, userId))).returning();
     if (!updated) throw new AppError(404, 'Task not found', 'NOT_FOUND');
-    return this.serialize(updated);
+    return serializeTask(updated);
   }
 
   async deleteTask(taskId: string, userId: string) {
@@ -150,7 +169,7 @@ export class TasksService {
       return { updated: row, changed: true };
     });
 
-    if (!changed) return this.serialize(updated);
+    if (!changed) return serializeTask(updated);
 
     if (updated.status === 'completed') {
       void this.publishCompletion(userId, updated);
@@ -160,7 +179,7 @@ export class TasksService {
       await this.retractCompletion(userId, taskId);
     }
 
-    return this.serialize(updated);
+    return serializeTask(updated);
   }
 
   /**
@@ -267,25 +286,6 @@ export class TasksService {
         medium: row?.medium ?? 0,
         low: row?.low ?? 0,
       },
-    };
-  }
-
-  private serialize(task: typeof tasks.$inferSelect) {
-    return {
-      id: task.id,
-      user_id: task.userId,
-      title: task.title,
-      description: task.description,
-      due_date: task.dueDate,
-      priority: task.priority,
-      status: task.status,
-      tags: task.tags ?? [],
-      sharing_override: task.sharingOverride,
-      series_id: task.seriesId,
-      due_time: task.dueTime,
-      completed_at: task.completedAt?.toISOString() ?? null,
-      created_at: task.createdAt.toISOString(),
-      updated_at: task.updatedAt.toISOString(),
     };
   }
 }

@@ -5,7 +5,9 @@ import { createDbMock } from '../helpers/db-mock.js';
 const dbMock = createDbMock();
 vi.mock('../../src/core/db/drizzle.js', () => ({ db: dbMock.db }));
 
-const { pruneFeedItems, FEED_PRUNE_BATCH } = await import('../../src/workers/cleanup.worker.js');
+const {
+  pruneFeedItems, pruneNotifications, pruneDevices, pruneDeletions, FEED_PRUNE_BATCH,
+} = await import('../../src/workers/cleanup.worker.js');
 
 const deleted = (n: number) => Array.from({ length: n }, () => ({ '?column?': 1 }));
 const executes = () => dbMock.trace.filter((c) => c.method === 'execute').length;
@@ -36,4 +38,15 @@ describe('the 30-day feed prune', () => {
     expect(await pruneFeedItems({ pauseMs: 0, maxBatches: 2 })).toBe(2 * FEED_PRUNE_BATCH);
     expect(executes()).toBe(2);
   });
+});
+
+describe('the other prunes', () => {
+  for (const [name, prune] of Object.entries({ pruneNotifications, pruneDevices, pruneDeletions })) {
+    it(`${name} works in batches too, and stops`, async () => {
+      dbMock.queueMany(deleted(FEED_PRUNE_BATCH), deleted(1));
+
+      expect(await prune({ pauseMs: 0 })).toBe(FEED_PRUNE_BATCH + 1);
+      expect(executes()).toBe(2);
+    });
+  }
 });

@@ -1,5 +1,6 @@
 import Redis, { type RedisOptions } from 'ioredis';
 import { env } from '../config/env.js';
+import { timeCommands } from '../timing/request-timing.js';
 
 const baseOptions: RedisOptions = {
   maxRetriesPerRequest: null, // Required by BullMQ
@@ -16,7 +17,7 @@ const baseOptions: RedisOptions = {
  * guard's account cache. Safe to share because none of those issue blocking
  * commands.
  */
-export const redis = new Redis(env.REDIS_URL, baseOptions);
+export const redis = timeCommands(new Redis(env.REDIS_URL, baseOptions));
 
 /**
  * A dedicated connection for one BullMQ Worker.

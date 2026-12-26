@@ -11,7 +11,7 @@ export const groupMembers = pgTable('group_members', {
   role: groupRoleEnum('role').default('member').notNull(),
   joinedAt: timestamp('joined_at').defaultNow().notNull(),
 }, (table) => [
+  // Leads with group_id, so it serves listing a group's members too.
   unique('uq_group_user').on(table.groupId, table.userId),
   index('idx_group_members_user_id').on(table.userId),
-  index('idx_group_members_group_id').on(table.groupId),
 ]);

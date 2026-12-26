@@ -8,6 +8,19 @@ import { notBlocked } from './blocks.js';
 import crypto from 'crypto';
 import { describeError } from '../../core/errors/describe-error.js';
 
+/**
+ * What a list of people shows of each. Selecting the whole row brought every
+ * friend's password hash, settings and email out of the database with it, only
+ * to be dropped here.
+ */
+const profileColumns = {
+  id: users.id,
+  username: users.username,
+  displayName: users.displayName,
+  photoUrl: users.photoUrl,
+  college: users.college,
+};
+
 export class SocialService {
   async getFriends(userId: string) {
     const rows = await db.select().from(friendships)
@@ -19,7 +32,7 @@ export class SocialService {
     const friendIds = rows.map(r => r.requesterId === userId ? r.addresseeId : r.requesterId);
     if (friendIds.length === 0) return [];
 
-    const friendUsers = await db.select().from(users)
+    const friendUsers = await db.select(profileColumns).from(users)
       .where(inArray(users.id, friendIds));
     return friendUsers.map(u => ({
       id: u.id, username: u.username, display_name: u.displayName, photo_url: u.photoUrl, college: u.college,
@@ -32,7 +45,7 @@ export class SocialService {
     if (rows.length === 0) return [];
 
     const requesterIds = rows.map(r => r.requesterId);
-    const requesters = await db.select().from(users)
+    const requesters = await db.select(profileColumns).from(users)
       .where(inArray(users.id, requesterIds));
     return rows.map(r => {
       const u = requesters.find(u => u.id === r.requesterId);
@@ -214,7 +227,7 @@ export class SocialService {
     const members = await db.select().from(groupMembers).where(eq(groupMembers.groupId, groupId));
     if (members.length === 0) return [];
     const userIds = members.map(m => m.userId);
-    const memberUsers = await db.select().from(users)
+    const memberUsers = await db.select(profileColumns).from(users)
       .where(inArray(users.id, userIds));
     return members.map(m => {
       const u = memberUsers.find(u => u.id === m.userId);
@@ -291,7 +304,7 @@ export class SocialService {
       .orderBy(groupJoinRequests.createdAt);
     if (requests.length === 0) return [];
 
-    const requesters = await db.select().from(users)
+    const requesters = await db.select(profileColumns).from(users)
       .where(inArray(users.id, requests.map((r) => r.userId)));
     return requests.map((r) => {
       const u = requesters.find((x) => x.id === r.userId);
@@ -560,7 +573,7 @@ export class SocialService {
       .orderBy(groupInvites.createdAt);
     if (invites.length === 0) return [];
 
-    const invitees = await db.select().from(users)
+    const invitees = await db.select(profileColumns).from(users)
       .where(inArray(users.id, invites.map((i) => i.inviteeId)));
     return invites.map((i) => {
       const u = invitees.find((x) => x.id === i.inviteeId);

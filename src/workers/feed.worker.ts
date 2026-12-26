@@ -4,16 +4,19 @@ import { createWorkerConnection, workerPollingOptions } from '../core/redis/redi
 import { createFeedItems, type FeedJob } from './feed.processor.js';
 import { describeError } from '../core/errors/describe-error.js';
 
-const worker = new Worker('feed', async (job: Job<FeedJob>) => {
-  const written = await createFeedItems(job.data);
-  console.log(
-    `[FeedWorker] ${job.data.type} for ${job.data.userId}: ` +
-      (written === 0 ? 'skipped (already posted, or no longer done)' : `${written} row(s)`),
-  );
-}, { connection: createWorkerConnection(), ...workerPollingOptions });
+/** Starts working through the queue. Close what it returns to stop. */
+export function createFeedWorker(): Worker {
+  const worker = new Worker('feed', async (job: Job<FeedJob>) => {
+    const written = await createFeedItems(job.data);
+    console.log(
+      `[FeedWorker] ${job.data.type} for ${job.data.userId}: ` +
+        (written === 0 ? 'skipped (already posted, or no longer done)' : `${written} row(s)`),
+    );
+  }, { connection: createWorkerConnection(), ...workerPollingOptions });
 
-worker.on('failed', (job, err) => {
-  console.error(`[FeedWorker] Job ${job?.id} failed:`, describeError(err));
-});
+  worker.on('failed', (job, err) => {
+    console.error(`[FeedWorker] Job ${job?.id} failed:`, describeError(err));
+  });
 
-export default worker;
+  return worker;
+}

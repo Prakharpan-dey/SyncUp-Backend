@@ -1,4 +1,4 @@
-import { pgTable, uuid, date, timestamp, pgEnum, unique, index } from 'drizzle-orm/pg-core';
+import { pgTable, uuid, date, timestamp, pgEnum, unique } from 'drizzle-orm/pg-core';
 import { subjects } from './subjects.js';
 
 export const attendanceStatusEnum = pgEnum('attendance_status', ['present', 'absent']);
@@ -11,6 +11,6 @@ export const attendanceSessions = pgTable('attendance_sessions', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 }, (table) => [
+  // Leads with subject_id, so it serves looking a subject's classes up too.
   unique('uq_subject_date').on(table.subjectId, table.sessionDate),
-  index('idx_attendance_sessions_subject_id').on(table.subjectId),
 ]);

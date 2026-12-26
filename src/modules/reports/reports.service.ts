@@ -23,7 +23,9 @@ export class ReportsService {
       throw new AppError(400, 'You cannot report yourself', 'BAD_REQUEST');
     }
 
-    const [reported] = await db.select().from(users).where(eq(users.id, input.user_id)).limit(1);
+    const [reported] = await db.select({
+      id: users.id, username: users.username, displayName: users.displayName,
+    }).from(users).where(eq(users.id, input.user_id)).limit(1);
     if (!reported) throw new AppError(404, 'User not found', 'NOT_FOUND');
 
     let post: typeof feedItems.$inferSelect | undefined;
@@ -60,7 +62,8 @@ export class ReportsService {
     if (!created) return { status: 'already_reported' as const };
 
     if (env.REPORTS_EMAIL) {
-      const [reporter] = await db.select().from(users).where(eq(users.id, reporterId)).limit(1);
+      const [reporter] = await db.select({ username: users.username })
+        .from(users).where(eq(users.id, reporterId)).limit(1);
       const mail = reportFiledEmail({
         reportId: created.id,
         reason: input.reason,

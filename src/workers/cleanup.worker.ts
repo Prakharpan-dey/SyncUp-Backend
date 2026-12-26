@@ -1,4 +1,4 @@
-import { and, eq, lt, or, sql } from 'drizzle-orm';
+import { and, eq, lt, or, sql, type SQL } from 'drizzle-orm';
 
 import { db } from '../core/db/drizzle.js';
 import { refreshTokens, authTokens } from '../core/db/schema/index.js';
@@ -72,15 +72,67 @@ const FEED_PRUNE_MAX_BATCHES = 500;
  *
  * Returns how many rows went.
  */
-export async function pruneFeedItems(
-  { pauseMs = 200, maxBatches = FEED_PRUNE_MAX_BATCHES } = {},
+export async function pruneFeedItems(options: PruneOptions = {}): Promise<number> {
+  return pruneOlderThan(FEED_RETENTION_DAYS, 'feed item(s)', sql`feed_items`, sql`created_at`, options);
+}
+
+/** The list shows the newest fifty, so past this nobody will see them again. */
+export const NOTIFICATION_RETENTION_DAYS = 90;
+
+/**
+ * Deletes old notifications. Safe for reminders: whether one was sent is kept
+ * on the task itself, so removing the record cannot make it go out again.
+ */
+export async function pruneNotifications(options: PruneOptions = {}): Promise<number> {
+  return pruneOlderThan(
+    NOTIFICATION_RETENTION_DAYS, 'notification(s)', sql`notifications`, sql`created_at`, options,
+  );
+}
+
+/**
+ * Nine months without opening the app. Firebase drops a token after the same
+ * time, so past it there is nothing left to deliver to.
+ */
+export const DEVICE_RETENTION_DAYS = 270;
+
+/** Forgets phones that have not registered for push in a long time. */
+export async function pruneDevices(options: PruneOptions = {}): Promise<number> {
+  return pruneOlderThan(
+    DEVICE_RETENTION_DAYS, 'push registration(s)', sql`user_devices`, sql`last_seen_at`, options,
+  );
+}
+
+/**
+ * How long a deletion is remembered. An app away for longer than this has to
+ * download everything again: see SYNC_MAX_AGE_DAYS, which must stay below it.
+ */
+export const DELETION_RETENTION_DAYS = 90;
+
+/** Forgets old deletions. */
+export async function pruneDeletions(options: PruneOptions = {}): Promise<number> {
+  return pruneOlderThan(
+    DELETION_RETENTION_DAYS, 'deletion record(s)', sql`deletions`, sql`deleted_at`, options,
+  );
+}
+
+interface PruneOptions {
+  pauseMs?: number;
+  maxBatches?: number;
+}
+
+async function pruneOlderThan(
+  days: number,
+  what: string,
+  table: SQL,
+  column: SQL,
+  { pauseMs = 200, maxBatches = FEED_PRUNE_MAX_BATCHES }: PruneOptions,
 ): Promise<number> {
   let total = 0;
   for (let batch = 0; batch < maxBatches; batch++) {
     const deleted = (await db.execute(sql`
-      DELETE FROM feed_items WHERE id IN (
-        SELECT id FROM feed_items
-        WHERE created_at < now() - make_interval(days => ${FEED_RETENTION_DAYS})
+      DELETE FROM ${table} WHERE id IN (
+        SELECT id FROM ${table}
+        WHERE ${column} < now() - make_interval(days => ${days})
         LIMIT ${FEED_PRUNE_BATCH}
       )
       RETURNING 1
@@ -91,7 +143,7 @@ export async function pruneFeedItems(
     await new Promise((resolve) => setTimeout(resolve, pauseMs));
   }
 
-  console.log(`[Cleanup] Pruned ${total} feed item(s) older than ${FEED_RETENTION_DAYS} days`);
+  console.log(`[Cleanup] Pruned ${total} ${what} older than ${days} days`);
   return total;
 }
 
@@ -99,13 +151,18 @@ let timer: NodeJS.Timeout | null = null;
 
 export function startCleanupSchedule(): void {
   const run = () => {
-    void pruneTokens().catch((err) => {
-      console.error('[Cleanup] Sweep failed:', describeError(err));
-    });
-    // Separate, so a failure in one sweep never skips the other.
-    void pruneFeedItems().catch((err) => {
-      console.error('[Cleanup] Feed prune failed:', describeError(err));
-    });
+    // Each on its own, so a failure in one never skips the others.
+    for (const [what, prune] of Object.entries({
+      Token: pruneTokens,
+      Feed: () => pruneFeedItems(),
+      Notification: () => pruneNotifications(),
+      Device: () => pruneDevices(),
+      Deletion: () => pruneDeletions(),
+    })) {
+      void prune().catch((err: unknown) => {
+        console.error(`[Cleanup] ${what} prune failed:`, describeError(err));
+      });
+    }
   };
 
   setTimeout(run, FIRST_RUN_DELAY_MS).unref();
