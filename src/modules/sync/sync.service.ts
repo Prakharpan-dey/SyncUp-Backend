@@ -1,4 +1,5 @@
-import { and, eq, gte, sql } from 'drizzle-orm';
+import { and, eq, getTableColumns, gte, sql, type SQL } from 'drizzle-orm';
+import type { PgTable } from 'drizzle-orm/pg-core';
 
 import { db } from '../../core/db/drizzle.js';
 import {
@@ -36,6 +37,25 @@ export function syncFrom(cursor: string | undefined, now: number): Date | null {
   return new Date(at - SYNC_OVERLAP_MS);
 }
 
+/** Every row of [table] that matches, as one JSON list. */
+const listOf = (table: PgTable, where: SQL | undefined) =>
+  sql`(SELECT coalesce(json_agg(${table}), '[]'::json) FROM ${table} WHERE ${where})`;
+
+/**
+ * A row that came back as JSON, as a select would have given it: under the
+ * schema's names, with dates as dates.
+ */
+export function fromJson<T extends PgTable>(table: T, row: Record<string, unknown>) {
+  return Object.fromEntries(
+    Object.entries(getTableColumns(table)).map(([key, column]) => {
+      const value = row[column.name] ?? null;
+      return [key, value === null ? null : column.mapFromDriverValue(value)];
+    }),
+  ) as T['$inferSelect'];
+}
+
+type Rows = Record<string, unknown>[];
+
 export class SyncService {
   /**
    * Everything the app keeps of [userId]'s, or only what has changed since
@@ -44,59 +64,57 @@ export class SyncService {
    *
    * `full` tells the two apart, and matters: with a full answer, whatever is not
    * in it is gone. With a partial one it is merely unchanged.
+   *
+   * All of it is one statement, for two reasons. It sees one state of the
+   * database: between separate reads a class could turn up whose subject was not
+   * there yet. And it is one wait, where the same reads in a transaction were
+   * fourteen trips, 2.5 seconds with the database in another region.
    */
   async changes(userId: string, cursor?: string) {
-    // One view of the database throughout. Between separate reads a class could
-    // turn up whose subject was not there yet.
-    return db.transaction(async (tx) => {
-      const [clock] = (await tx.execute(
-        sql`SELECT floor(extract(epoch FROM now()) * 1000)::text AS ms`,
-      )) as unknown as [{ ms: string }];
-      const now = Number(clock.ms);
-      const since = syncFrom(cursor, now);
+    const since = syncFrom(cursor, Date.now());
 
-      const taskRows = await tx.select().from(tasks)
-        .where(and(eq(tasks.userId, userId), since ? gte(tasks.updatedAt, since) : undefined));
-      const seriesRows = await tx.select().from(taskSeries)
-        .where(and(eq(taskSeries.userId, userId), since ? gte(taskSeries.updatedAt, since) : undefined));
-      const subjectRows = await tx.select().from(subjects)
-        .where(and(eq(subjects.userId, userId), since ? gte(subjects.updatedAt, since) : undefined));
-      const sessionRows = await tx.select({ session: attendanceSessions })
-        .from(attendanceSessions)
-        .innerJoin(subjects, eq(subjects.id, attendanceSessions.subjectId))
-        .where(and(
-          eq(subjects.userId, userId),
-          since ? gte(attendanceSessions.updatedAt, since) : undefined,
-        ));
+    const mySubjects = sql`(SELECT ${subjects.id} FROM ${subjects} WHERE ${subjects.userId} = ${userId})`;
+    // Not what has been put back since under the same id, as retrying an upload
+    // does: that is in the other lists.
+    const gone = since ? listOf(deletions, and(
+      eq(deletions.userId, userId),
+      gte(deletions.deletedAt, since),
+      sql`NOT EXISTS (SELECT 1 FROM ${tasks} WHERE ${tasks.id} = ${deletions.entityId})`,
+      sql`NOT EXISTS (SELECT 1 FROM ${taskSeries} WHERE ${taskSeries.id} = ${deletions.entityId})`,
+      sql`NOT EXISTS (SELECT 1 FROM ${subjects} WHERE ${subjects.id} = ${deletions.entityId})`,
+      sql`NOT EXISTS (SELECT 1 FROM ${attendanceSessions} WHERE ${attendanceSessions.id} = ${deletions.entityId})`,
+    )) : sql`'[]'::json`;
 
-      const deleted: Record<DeletedEntity, string[]> = {
-        task: [], task_series: [], subject: [], attendance_session: [],
-      };
-      if (since) {
-        // Not what has been put back since under the same id, as retrying an
-        // upload does: that is in the lists above.
-        const gone = await tx.select({ type: deletions.entityType, id: deletions.entityId })
-          .from(deletions)
-          .where(and(
-            eq(deletions.userId, userId),
-            gte(deletions.deletedAt, since),
-            sql`NOT EXISTS (SELECT 1 FROM ${tasks} WHERE ${tasks.id} = ${deletions.entityId})`,
-            sql`NOT EXISTS (SELECT 1 FROM ${taskSeries} WHERE ${taskSeries.id} = ${deletions.entityId})`,
-            sql`NOT EXISTS (SELECT 1 FROM ${subjects} WHERE ${subjects.id} = ${deletions.entityId})`,
-            sql`NOT EXISTS (SELECT 1 FROM ${attendanceSessions} WHERE ${attendanceSessions.id} = ${deletions.entityId})`,
-          ));
-        for (const { type, id } of gone) deleted[type].push(id);
-      }
+    // The next cursor is the database's time, not ours: it is what sets most of
+    // the times it will be compared with.
+    const [row] = (await db.execute(sql`SELECT
+      floor(extract(epoch FROM now()) * 1000)::text AS now,
+      ${listOf(tasks, and(eq(tasks.userId, userId), since ? gte(tasks.updatedAt, since) : undefined))} AS tasks,
+      ${listOf(taskSeries, and(eq(taskSeries.userId, userId), since ? gte(taskSeries.updatedAt, since) : undefined))} AS series,
+      ${listOf(subjects, and(eq(subjects.userId, userId), since ? gte(subjects.updatedAt, since) : undefined))} AS subjects,
+      ${listOf(attendanceSessions, and(
+        sql`${attendanceSessions.subjectId} IN ${mySubjects}`,
+        since ? gte(attendanceSessions.updatedAt, since) : undefined,
+      ))} AS sessions,
+      ${gone} AS gone`,
+    )) as unknown as [{ now: string; tasks: Rows; series: Rows; subjects: Rows; sessions: Rows; gone: Rows }];
 
-      return {
-        cursor: new Date(now).toISOString(),
-        full: since === null,
-        tasks: taskRows.map(serializeTask),
-        task_series: seriesRows.map(serializeSeries),
-        subjects: subjectRows.map(serializeSubject),
-        attendance_sessions: sessionRows.map((r) => serializeSession(r.session)),
-        deleted,
-      };
-    }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
+    const deleted: Record<DeletedEntity, string[]> = {
+      task: [], task_series: [], subject: [], attendance_session: [],
+    };
+    for (const each of row.gone) {
+      const { entityType, entityId } = fromJson(deletions, each);
+      deleted[entityType].push(entityId);
+    }
+
+    return {
+      cursor: new Date(Number(row.now)).toISOString(),
+      full: since === null,
+      tasks: row.tasks.map((r) => serializeTask(fromJson(tasks, r))),
+      task_series: row.series.map((r) => serializeSeries(fromJson(taskSeries, r))),
+      subjects: row.subjects.map((r) => serializeSubject(fromJson(subjects, r))),
+      attendance_sessions: row.sessions.map((r) => serializeSession(fromJson(attendanceSessions, r))),
+      deleted,
+    };
   }
 }
