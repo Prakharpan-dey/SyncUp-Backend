@@ -14,6 +14,8 @@ declare module 'fastify' {
     sessionId?: string;
     /** True once the user has confirmed their email address. */
     userEmailVerified: boolean;
+    /** Set by `startAccountLookup`, for `authGuard` to collect. */
+    accountLookup?: AccountLookup;
   }
 }
 
@@ -32,16 +34,66 @@ const CACHE_PREFIX = 'auth:user:';
  */
 const CACHE_TTL_SECONDS = 300;
 
-async function loadAccountState(userId: string): Promise<AccountState> {
-  const cacheKey = `${CACHE_PREFIX}${userId}`;
+/** A cache read already on its way when the guard comes to need it. */
+interface AccountLookup {
+  userId: string;
+  state: Promise<{ value: AccountState | null; answeredAt: number }>;
+}
 
+/**
+ * How old an early answer may be. The guard runs once the body has arrived, and
+ * a client decides how long that takes: without this, holding an upload open
+ * would hold on to an account since deleted, or an email since unconfirmed.
+ */
+const LOOKUP_MAX_AGE_MS = 1000;
+
+async function readCachedState(userId: string): Promise<AccountState | null> {
   try {
-    const cached = await redis.get(cacheKey);
-    if (cached) return JSON.parse(cached) as AccountState;
+    const cached = await redis.get(`${CACHE_PREFIX}${userId}`);
+    return cached ? JSON.parse(cached) as AccountState : null;
   } catch {
     // Redis being unavailable must not lock everyone out — fall through to the
     // database and treat the cache as a pure optimization.
+    return null;
   }
+}
+
+/**
+ * Sends the guard's cache read as the request arrives, so that it travels with
+ * the rate limiter's trip to Redis instead of after it.
+ *
+ * It decides nothing: the guard still checks the token itself. Nor does it go to
+ * the database when the cache is empty, which has to wait for the limiter.
+ */
+export function startAccountLookup(
+  request: FastifyRequest,
+  _reply: FastifyReply,
+  done: () => void,
+): void {
+  const header = request.headers.authorization;
+  // Unknown routes are not rate limited, so they must not cost a trip.
+  if (!request.is404 && header?.startsWith('Bearer ')) {
+    try {
+      const { sub: userId } = verifyAccessToken(header.split(' ')[1]);
+      request.accountLookup = {
+        userId,
+        state: readCachedState(userId).then((value) => ({ value, answeredAt: performance.now() })),
+      };
+    } catch {
+      // Not a valid token. The guard answers that, where there is one.
+    }
+  }
+  done();
+}
+
+async function loadAccountState(userId: string, lookup?: AccountLookup): Promise<AccountState> {
+  const cacheKey = `${CACHE_PREFIX}${userId}`;
+
+  const early = lookup?.userId === userId ? await lookup.state : undefined;
+  const cached = early && performance.now() - early.answeredAt <= LOOKUP_MAX_AGE_MS
+    ? early.value
+    : await readCachedState(userId);
+  if (cached) return cached;
 
   const [row] = await db
     .select({ id: users.id, emailVerifiedAt: users.emailVerifiedAt })
@@ -99,7 +151,7 @@ export async function authGuard(request: FastifyRequest, reply: FastifyReply) {
     return reply.status(401).send({ message: 'Invalid or expired token', code: 'UNAUTHORIZED' });
   }
 
-  const account = await loadAccountState(userId);
+  const account = await loadAccountState(userId, request.accountLookup);
   if (!account.exists) {
     return reply.status(401).send({ message: 'Account no longer exists', code: 'ACCOUNT_GONE' });
   }

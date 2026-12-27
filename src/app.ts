@@ -8,6 +8,7 @@ import { redis } from './core/redis/redis.js';
 import { accountOrIpKey } from './core/security/rate-limit-key.js';
 import { reportTimings } from './core/timing/request-timing.js';
 import { BODY_LIMIT } from './core/validation/limits.js';
+import { startAccountLookup } from './core/middleware/auth.middleware.js';
 import { errorHandler } from './core/middleware/error-handler.js';
 import { authRoutes } from './modules/auth/auth.routes.js';
 import { accountRoutes } from './modules/account/account.routes.js';
@@ -69,6 +70,8 @@ export async function buildApp(): Promise<FastifyInstance> {
   // Parses urlencoded bodies, which the browser-facing password-reset form
   // submits. Every other endpoint is JSON.
   await app.register(formbody);
+  // Sent alongside the rate limiter's own trip to Redis, not after it.
+  app.addHook('onRequest', startAccountLookup);
   // Redis-backed so counters survive restarts and are shared across replicas.
   await app.register(rateLimit, {
     max: 100,
