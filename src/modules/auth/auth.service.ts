@@ -1,5 +1,5 @@
 import { db } from '../../core/db/drizzle.js';
-import { users, refreshTokens, groups, groupMembers, userDevices } from '../../core/db/schema/index.js';
+import { users, refreshTokens, groups, userDevices } from '../../core/db/schema/index.js';
 import crypto from 'crypto';
 import { eq, and, or, ne, desc, isNull, sql } from 'drizzle-orm';
 import { hashPassword, comparePassword } from '../../core/utils/password.js';
@@ -574,36 +574,26 @@ export class AuthService {
    * its history would disappear the moment its creator left.
    */
   private async reassignOwnedGroups(tx: Transaction, userId: string) {
-    const owned = await tx
-      .select({ id: groups.id })
-      .from(groups)
-      .where(eq(groups.ownerId, userId));
+    // Two statements however many groups there are. It used to be three for
+    // each, with everyone's rows locked for all those trips to the database.
+    await tx.execute(sql`
+      WITH heirs AS (
+        SELECT DISTINCT ON (m.group_id) m.id, m.group_id, m.user_id
+        FROM group_members m
+        JOIN groups g ON g.id = m.group_id
+        WHERE g.owner_id = ${userId} AND m.user_id <> ${userId}
+        ORDER BY m.group_id, m.joined_at, m.id
+      ), promoted AS (
+        UPDATE group_members m SET role = 'owner'
+        FROM heirs WHERE m.id = heirs.id
+      )
+      UPDATE groups g
+      SET owner_id = heirs.user_id, updated_at = ${new Date().toISOString()}::timestamp
+      FROM heirs WHERE g.id = heirs.group_id
+    `);
 
-    for (const group of owned) {
-      const [successor] = await tx
-        .select({ userId: groupMembers.userId })
-        .from(groupMembers)
-        .where(and(
-          eq(groupMembers.groupId, group.id),
-          ne(groupMembers.userId, userId),
-        ))
-        .orderBy(groupMembers.joinedAt)
-        .limit(1);
-
-      if (successor) {
-        await tx.update(groups)
-          .set({ ownerId: successor.userId, updatedAt: new Date() })
-          .where(eq(groups.id, group.id));
-        await tx.update(groupMembers)
-          .set({ role: 'owner' })
-          .where(and(
-            eq(groupMembers.groupId, group.id),
-            eq(groupMembers.userId, successor.userId),
-          ));
-      } else {
-        await tx.delete(groups).where(eq(groups.id, group.id));
-      }
-    }
+    // Whatever is still theirs has nobody else in it.
+    await tx.delete(groups).where(eq(groups.ownerId, userId));
   }
 
   /**

@@ -1,0 +1,29 @@
+# Runs on every push. With "Wait for CI" on in Railway, a push that fails here
+# is not deployed and the version already running stays up.
+name: Test
+
+on:
+  push:
+  pull_request:
+
+# Nothing here writes to the repository.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      # The npm that writes package-lock.json, as in the Dockerfile. The one that
+      # comes with Node 22 refuses this lockfile.
+      - run: npm install -g npm@11.7.0
+      - run: npm ci
+      - run: npm run lint
+      # No database or secrets: tests/setup.ts points everything at addresses
+      # that cannot be reached.
+      - run: npm test

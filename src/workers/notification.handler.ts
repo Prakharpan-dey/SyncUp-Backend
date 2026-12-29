@@ -1,14 +1,20 @@
+import type { messaging } from 'firebase-admin';
 import { inArray, eq } from 'drizzle-orm';
 
 import { db } from '../core/db/drizzle.js';
 import { notifications, notificationTypeEnum, userDevices, users } from '../core/db/schema/index.js';
+import { describeError } from '../core/errors/describe-error.js';
 import { getMessaging } from './messaging.js';
+
+type BatchResponse = messaging.BatchResponse;
 
 /** One of the values the `notification_type` column accepts. */
 export type NotificationType = (typeof notificationTypeEnum.enumValues)[number];
 
 /** The shape `enqueueNotification` puts on the queue. */
 export interface NotificationJobData {
+  /** The row it is saved as. Missing from jobs queued before it was added. */
+  id?: string;
   userId: string;
   type: NotificationType;
   title: string;
@@ -80,23 +86,54 @@ export async function pushAllowed(
   return settings[key] !== false;
 }
 
+/** Failures that pass, and that mean Google never took the message. */
+const TEMPORARY = new Set([
+  'app/network-error',
+  'messaging/server-unavailable',
+  'messaging/internal-error',
+]);
+
 /**
- * Delivers one queued notification.
+ * Why a push should be tried again, or null when it should not.
+ *
+ * Only if no phone can have it: a retry goes to all of them, and buzzing twice
+ * is worse than one of them missing out. A request that ran out of time may
+ * well have been delivered, so it counts as sent.
+ */
+function worthRetrying({ responses }: BatchResponse): string | null {
+  if (responses.some((r) => r.success || r.error?.code === 'app/network-timeout')) return null;
+  return responses.find((r) => r.error && TEMPORARY.has(r.error.code))?.error?.code ?? null;
+}
+
+/**
+ * The connection to Google can break with some phones already reached. The
+ * error then carries how each one went; without that, nothing was sent.
+ */
+async function whatGotThrough(err: unknown): Promise<BatchResponse> {
+  const pending = (err as { pendingBatchResponse?: Promise<BatchResponse> } | null)
+    ?.pendingBatchResponse;
+  if (!pending) throw err;
+  return pending;
+}
+
+/**
+ * Delivers one queued notification. Safe to run again after it has thrown.
  *
  * Separated from the BullMQ wiring so it can be driven directly: importing the
  * worker module constructs a `Worker`, which opens a Redis connection and makes
  * the delivery rules untestable.
  */
 export async function handleNotificationJob(data: NotificationJobData) {
-  const { userId, type, title, body, metadata, deepLink } = data;
+  const { id, userId, type, title, body, metadata, deepLink } = data;
 
   // The in-app notification centre reads from this table, so it is written
   // whether or not a push can be delivered.
   await db.insert(notifications).values({
+    ...(id && { id }),
     userId, type, title, body,
     metadata: metadata ?? {},
     deepLink,
-  });
+  }).onConflictDoNothing();
 
   // The preference governs interruptions, not whether the event happened — the
   // row above is still written, so a muted notification remains discoverable in
@@ -131,7 +168,7 @@ export async function handleNotificationJob(data: NotificationJobData) {
     tokens: devices.map((d) => d.token),
     notification: { title, body },
     data: { deep_link: deepLink ?? '' },
-  });
+  }).catch(whatGotThrough);
 
   // Uninstalls and reinstalls leave dead tokens behind; FCM tells us which, and
   // keeping them would mean retrying failures forever.
@@ -143,8 +180,16 @@ export async function handleNotificationJob(data: NotificationJobData) {
   });
 
   if (stale.length > 0) {
-    await db.delete(userDevices).where(inArray(userDevices.token, stale));
+    // Tidying up. Failing here must not send the notification again.
+    try {
+      await db.delete(userDevices).where(inArray(userDevices.token, stale));
+    } catch (err) {
+      console.error('[NotificationWorker] Could not remove old devices:', describeError(err));
+    }
   }
+
+  const reason = worthRetrying(response);
+  if (reason) throw new Error(`Push not sent: ${reason}`);
 
   console.log(
     `[NotificationWorker] Pushed to ${userId}: ${type} ` +
