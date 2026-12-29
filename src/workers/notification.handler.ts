@@ -1,12 +1,10 @@
-import type { messaging } from 'firebase-admin';
+import type { BatchResponse, Messaging, MulticastMessage } from 'firebase-admin/messaging';
 import { inArray, eq } from 'drizzle-orm';
 
 import { db } from '../core/db/drizzle.js';
 import { notifications, notificationTypeEnum, userDevices, users } from '../core/db/schema/index.js';
 import { describeError } from '../core/errors/describe-error.js';
 import { getMessaging } from './messaging.js';
-
-type BatchResponse = messaging.BatchResponse;
 
 /** One of the values the `notification_type` column accepts. */
 export type NotificationType = (typeof notificationTypeEnum.enumValues)[number];
@@ -89,9 +87,21 @@ export async function pushAllowed(
 /** Failures that pass, and that mean Google never took the message. */
 const TEMPORARY = new Set([
   'app/network-error',
+  // Signing in to Google failed, which without a network it always does.
+  'app/invalid-credential',
   'messaging/server-unavailable',
   'messaging/internal-error',
 ]);
+
+/**
+ * Why one phone was not reached. A lost connection is reported as
+ * `messaging/unknown-error`, with what really happened to this phone first in
+ * the list of errors inside it.
+ */
+function failureCode({ error }: BatchResponse['responses'][number]): string | undefined {
+  const inner = error?.cause instanceof AggregateError ? error.cause.errors[0] : undefined;
+  return inner?.code ?? error?.code;
+}
 
 /**
  * Why a push should be tried again, or null when it should not.
@@ -101,19 +111,29 @@ const TEMPORARY = new Set([
  * well have been delivered, so it counts as sent.
  */
 function worthRetrying({ responses }: BatchResponse): string | null {
-  if (responses.some((r) => r.success || r.error?.code === 'app/network-timeout')) return null;
-  return responses.find((r) => r.error && TEMPORARY.has(r.error.code))?.error?.code ?? null;
+  const codes = responses.map(failureCode);
+  if (responses.some((r) => r.success) || codes.includes('app/network-timeout')) return null;
+  return codes.find((code) => code !== undefined && TEMPORARY.has(code)) ?? null;
 }
 
+/** Longer than the library's own five tries of 15 seconds each. */
+export const SEND_LIMIT_MS = 100_000;
+
 /**
- * The connection to Google can break with some phones already reached. The
- * error then carries how each one went; without that, nothing was sent.
+ * Sends, or gives up with null. When Google drops the connection in the middle
+ * of a request the library never answers at all, and since notifications go
+ * out one at a time, every later one would wait behind it.
  */
-async function whatGotThrough(err: unknown): Promise<BatchResponse> {
-  const pending = (err as { pendingBatchResponse?: Promise<BatchResponse> } | null)
-    ?.pendingBatchResponse;
-  if (!pending) throw err;
-  return pending;
+async function send(messaging: Messaging, message: MulticastMessage): Promise<BatchResponse | null> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), SEND_LIMIT_MS);
+  });
+  try {
+    return await Promise.race([messaging.sendEachForMulticast(message), limit]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -164,16 +184,22 @@ export async function handleNotificationJob(data: NotificationJobData) {
     return;
   }
 
-  const response = await messaging.sendEachForMulticast({
+  const response = await send(messaging, {
     tokens: devices.map((d) => d.token),
     notification: { title, body },
     data: { deep_link: deepLink ?? '' },
-  }).catch(whatGotThrough);
+  });
+
+  // It may have arrived, so it is not sent again.
+  if (!response) {
+    console.error(`[NotificationWorker] No answer from Google for ${userId}: ${type}`);
+    return;
+  }
 
   // Uninstalls and reinstalls leave dead tokens behind; FCM tells us which, and
   // keeping them would mean retrying failures forever.
   const stale = response.responses.flatMap((r, i) => {
-    const code = r.error?.code;
+    const code = failureCode(r);
     const gone = code === 'messaging/registration-token-not-registered'
       || code === 'messaging/invalid-registration-token';
     return gone ? [devices[i].token] : [];

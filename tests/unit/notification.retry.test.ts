@@ -22,7 +22,7 @@ vi.mock('bullmq', () => ({
   },
 }));
 
-const { handleNotificationJob } = await import('../../src/workers/notification.handler.js');
+const { handleNotificationJob, SEND_LIMIT_MS } = await import('../../src/workers/notification.handler.js');
 const { enqueueNotification } = await import('../../src/core/queues/notification.queue.js');
 
 const ID = '11111111-1111-4111-8111-111111111111';
@@ -32,6 +32,14 @@ const job = (over = {}) => ({
 
 const ok = { success: true };
 const failed = (code: string) => ({ success: false, error: { code } });
+/** How the push library reports a lost connection: the phone's own error first, then the connection's. */
+const lost = (code: string) => ({
+  success: false,
+  error: {
+    code: 'messaging/unknown-error',
+    cause: new AggregateError([{ code }, { code: 'app/network-error' }]),
+  },
+});
 /** What the push library answers: one entry per phone. */
 const replies = (...responses: { success: boolean }[]) => ({
   responses, successCount: responses.filter((r) => r.success).length,
@@ -73,11 +81,15 @@ describe('a push that did not go out is tried again', () => {
     await expect(handleNotificationJob(job())).rejects.toThrow('no route to Google');
   });
 
-  it('when the connection broke before anything got through', async () => {
+  it.each([failed, lost])('when signing in to Google failed', async (how) => {
     arrange(1);
-    send.mockRejectedValue(Object.assign(new Error('GOAWAY'), {
-      pendingBatchResponse: Promise.resolve(replies(failed('app/network-error'))),
-    }));
+    send.mockResolvedValue(replies(how('app/invalid-credential')));
+    await expect(handleNotificationJob(job())).rejects.toThrow('app/invalid-credential');
+  });
+
+  it('when the connection broke before anything got through', async () => {
+    arrange(2);
+    send.mockResolvedValue(replies(lost('app/network-error'), lost('app/network-error')));
     await expect(handleNotificationJob(job())).rejects.toThrow('app/network-error');
   });
 });
@@ -97,10 +109,32 @@ describe('but never one that may have arrived', () => {
 
   it('the connection broke after one got through', async () => {
     arrange(2);
-    send.mockRejectedValue(Object.assign(new Error('GOAWAY'), {
-      pendingBatchResponse: Promise.resolve(replies(ok, failed('app/network-error'))),
-    }));
+    send.mockResolvedValue(replies(ok, lost('app/network-error')));
     await handleNotificationJob(job());
+  });
+
+  it('the connection broke after one ran out of time', async () => {
+    arrange(2);
+    send.mockResolvedValue(replies(lost('app/network-timeout'), lost('app/network-error')));
+    await handleNotificationJob(job());
+  });
+
+  // The library does this when the connection is cut in the middle of a
+  // request. One notification goes out at a time, so it must not wait forever.
+  it('Google never answers: given up after a while', async () => {
+    vi.useFakeTimers();
+    try {
+      arrange(1);
+      send.mockReturnValue(new Promise(() => {}));
+      let done = false;
+      const handling = handleNotificationJob(job()).then(() => { done = true; });
+      await vi.advanceTimersByTimeAsync(SEND_LIMIT_MS - 1);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await handling;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('tidying up old phones failed afterwards', async () => {

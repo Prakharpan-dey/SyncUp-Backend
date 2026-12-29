@@ -1,8 +1,5 @@
-import type { messaging } from 'firebase-admin';
+import type { Messaging } from 'firebase-admin/messaging';
 import { describeError } from '../core/errors/describe-error.js';
-
-/** Aliased so the exported signature does not name a deep internal path. */
-type Messaging = messaging.Messaging;
 
 /**
  * Firebase Admin, loaded once and only if credentials exist.
@@ -18,20 +15,16 @@ export function getMessaging(): Promise<Messaging | null> {
       return null;
     }
     try {
-      // `.default`, not the namespace: firebase-admin is CommonJS, and under a
-      // dynamic ESM import every named export comes back undefined. Reading
-      // `admin.apps` off the namespace threw a TypeError that this catch
-      // swallowed, so push silently degraded to "not configured" even with
-      // credentials present.
-      const { default: admin } = await import('firebase-admin');
-      if (admin.apps.length === 0) {
-        admin.initializeApp({
+      const { applicationDefault, cert, getApps, initializeApp } = await import('firebase-admin/app');
+      const messaging = await import('firebase-admin/messaging');
+      if (getApps().length === 0) {
+        initializeApp({
           credential: process.env.FIREBASE_SERVICE_ACCOUNT
-            ? admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT))
-            : admin.credential.applicationDefault(),
+            ? cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT))
+            : applicationDefault(),
         });
       }
-      return admin.messaging();
+      return messaging.getMessaging();
     } catch (err) {
       console.error('[NotificationWorker] Firebase init failed:', describeError(err));
       return null;
